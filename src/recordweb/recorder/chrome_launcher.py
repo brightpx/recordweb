@@ -38,7 +38,7 @@ def find_chrome() -> str | None:
     return None
 
 
-def build_chrome_command(exe, profile_dir, port=9222, url=None) -> list[str]:
+def build_chrome_command(exe, profile_dir, port=9222, url=None, proxy_server=None) -> list[str]:
     cmd = [
         str(exe),
         f"--remote-debugging-port={port}",
@@ -48,12 +48,14 @@ def build_chrome_command(exe, profile_dir, port=9222, url=None) -> list[str]:
         "--no-default-browser-check",
         "--window-size=1280,900",
     ]
+    if proxy_server:
+        cmd.append(f"--proxy-server={proxy_server}")
     if url:
         cmd.append(url)
     return cmd
 
 
-def launch_chrome(profile_dir, port=9222, url=None, exe=None) -> subprocess.Popen:
+def launch_chrome(profile_dir, port=9222, url=None, exe=None, proxy_server=None) -> subprocess.Popen:
     exe = exe or find_chrome()
     if not exe:
         raise FileNotFoundError(
@@ -62,5 +64,5 @@ def launch_chrome(profile_dir, port=9222, url=None, exe=None) -> subprocess.Pope
     kwargs = {}
     if os.name == "nt":
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    return subprocess.Popen(build_chrome_command(exe, profile_dir, port, url),
+    return subprocess.Popen(build_chrome_command(exe, profile_dir, port, url, proxy_server),
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)

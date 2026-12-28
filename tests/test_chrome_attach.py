@@ -24,6 +24,44 @@ def test_build_chrome_command_uses_debug_port_and_separate_profile():
     assert cmd[-1] == "http://x/"
 
 
+def test_build_chrome_command_with_proxy():
+    cmd = build_chrome_command(r"C:\Chrome\chrome.exe", r"C:\prof", proxy_server="127.0.0.1:18080")
+    assert "--proxy-server=127.0.0.1:18080" in cmd
+
+
+def test_mitm_chrome_command_wires_proxy_and_stops(tmp_path, monkeypatch):
+    import recordweb.recorder.chrome_launcher as launcher
+    from recordweb import cli
+
+    seen = {}
+    bundle = tmp_path / "pop.record"
+
+    class FakeMitm:
+        pid = 31337
+        def poll(self): return None
+        def terminate(self): seen["terminated"] = True
+        def wait(self, timeout=None): return 0
+
+    fake = FakeMitm()
+    monkeypatch.setattr("shutil.which", lambda name, path=None: "mitmdump")
+    monkeypatch.setattr("subprocess.Popen", lambda *a, **k: fake)
+
+    def fake_launch(profile_dir, port=9222, url=None, exe=None, proxy_server=None):
+        seen["proxy"] = proxy_server
+        seen["url"] = url
+        bundle.mkdir(parents=True, exist_ok=True)
+        (bundle / "STOP").write_text("done", encoding="utf-8")  # simulate user finished
+        return type("P", (), {"pid": 4242})()
+
+    monkeypatch.setattr(launcher, "launch_chrome", fake_launch)
+    rc = cli.main(["mitm-chrome", "--bundle", str(bundle), "--listen-port", "18080",
+                   "--url", "https://www.popmart.com/"])
+    assert rc == 0
+    assert seen["proxy"] == "127.0.0.1:18080"
+    assert seen["url"] == "https://www.popmart.com/"
+    assert seen["terminated"] is True
+
+
 def test_find_chrome_returns_path_or_none():
     found = find_chrome()
     assert found is None or found.lower().endswith("chrome.exe")

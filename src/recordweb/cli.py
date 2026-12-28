@@ -44,6 +44,13 @@ def main(argv=None) -> int:
     p.add_argument("--port", type=int, default=9222)
     p.add_argument("--url", default="")
 
+    p = sub.add_parser("mitm-chrome", help="one-shot: start mitmproxy + open a normal Chrome proxied through it")
+    p.add_argument("--bundle", required=True)
+    p.add_argument("--listen-port", type=int, default=8080)
+    p.add_argument("--profile", default="recordings/chrome-profile")
+    p.add_argument("--url", default="")
+    p.add_argument("--ignore-hosts", default="")
+
     p = sub.add_parser("mitm", help="record via mitmproxy (any browser/app through the proxy)")
     p.add_argument("--bundle", required=True)
     p.add_argument("--listen-port", type=int, default=8080)
@@ -111,6 +118,51 @@ def main(argv=None) -> int:
         print(f"Chrome เปิดแล้ว (pid {proc.pid}) ที่ debugging port {args.port} profile: {args.profile}")
         print("login/ทำ flow ในหน้าต่างนั้น แล้วรัน:  recordweb record --cdp --url \"\" --bundle <dir>")
         print("หรือหยุดบันทึกจากเว็บ UI (ปุ่มหยุด) ได้เช่นกัน หน้าต่าง Chrome จะไม่ถูกปิด")
+    elif args.cmd == "mitm-chrome":
+        import os
+        import shutil
+        import subprocess
+        import time
+        from recordweb.recorder.chrome_launcher import launch_chrome
+
+        candidate = Path(sys.executable).parent / ("mitmdump.exe" if os.name == "nt" else "mitmdump")
+        mitmdump = shutil.which("mitmdump") or (str(candidate) if candidate.exists() else None)
+        if not mitmdump:
+            print("mitmproxy is not installed. Install with: pip install \"recordweb[mitm]\"", file=sys.stderr)
+            return 2
+        bundle = Path(args.bundle)
+        bundle.mkdir(parents=True, exist_ok=True)
+        stop_file = bundle / "STOP"
+        if stop_file.exists():
+            stop_file.unlink()
+        addon = Path(__file__).parent / "recorder" / "mitm_addon.py"
+        proxy = f"127.0.0.1:{args.listen_port}"
+        mitm_cmd = [mitmdump, "-s", str(addon), "--listen-port", str(args.listen_port),
+                    "--listen-host", "127.0.0.1"]
+        if args.ignore_hosts:
+            mitm_cmd += ["--ignore-hosts", args.ignore_hosts]
+        env = {**os.environ, "RW_BUNDLE": str(bundle)}
+        mitm_proc = subprocess.Popen(mitm_cmd, env=env)
+        print(f"mitmproxy เริ่มแล้วที่ {proxy} -> บันทึกลง {bundle}")
+        print("ครั้งแรกเท่านั้น: ติดตั้ง CA ของ mitmproxy (ดู README หัวข้อ MITM) ไม่งั้นเว็บ HTTPS จะขึ้นไม่ปลอดภัย")
+        try:
+            chrome = launch_chrome(args.profile, url=args.url or None, proxy_server=proxy)
+            print(f"Chrome เปิดแล้ว (pid {chrome.pid}) — login/ทำ flow ในหน้าต่างนั้นได้เลย")
+            print(f"เสร็จแล้วหยุดบันทึกด้วย: สร้างไฟล์ {stop_file} หรือกด Ctrl+C ที่นี่")
+            while mitm_proc.poll() is None:
+                if stop_file.exists():
+                    break
+                time.sleep(0.3)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if mitm_proc.poll() is None:
+                mitm_proc.terminate()
+                try:
+                    mitm_proc.wait(timeout=10)
+                except Exception:
+                    mitm_proc.kill()
+        print(f"หยุดบันทึกแล้ว bundle อยู่ที่ {bundle}")
     elif args.cmd == "mitm":
         import os
         import shutil
