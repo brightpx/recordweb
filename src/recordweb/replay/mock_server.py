@@ -10,7 +10,9 @@ from fastapi.responses import JSONResponse, Response
 from recordweb.analyzer.catalog import normalize_path
 from recordweb.bundle.reader import Bundle, read_bundle
 
-DROP_RESPONSE_HEADERS = {"content-length", "transfer-encoding", "connection"}
+# Bodies are stored decoded (MITM/Playwright decompress), so replaying a
+# stale Content-Encoding makes clients fail de-compressing plain bytes.
+DROP_RESPONSE_HEADERS = {"content-length", "transfer-encoding", "connection", "content-encoding"}
 VOLATILE_HEADERS = ["authorization", "cookie", "date", "x-request-id", "user-agent"]
 VOLATILE_QUERY = ["ts", "timestamp", "t", "_", "nonce", "sig", "signature",
                   "expires", "expiry", "random", "cache", "cb", "v"]

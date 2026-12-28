@@ -17,7 +17,8 @@ def to_wiremock(bundle, redacted=True) -> list[dict]:
         mapping = {
             "request": {"method": req.get("method", "GET"), "urlPattern": f"^{pattern}$"},
             "response": {"status": resp.get("status") or 200,
-                         "headers": {h["name"]: h["value"] for h in (resp.get("headers") or [])}},
+                         "headers": {h["name"]: h["value"] for h in (resp.get("headers") or [])
+                                     if h.get("name", "").lower() not in ("content-encoding", "content-length")}},
         }
         if view.get("truncated"):
             mapping["response"]["_comment"] = "WARNING: recorded truncated (missing body parts)"

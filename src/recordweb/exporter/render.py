@@ -31,7 +31,8 @@ def _har(bundle, redacted: bool) -> dict:
     from recordweb.analyzer.redact import redact_entry
     out = []
     for e in bundle.entries():
-        view = redact_entry(e) if redacted else e
+        import copy as _copy
+        view = redact_entry(e) if redacted else _copy.deepcopy(e)
         entry = {"startedDateTime": view.get("startedDateTime"),
                  "time": view.get("duration_ms") or 0,
                  "request": view.get("request") or {},
@@ -53,6 +54,12 @@ def _har(bundle, redacted: bool) -> dict:
                     node["text"] = base64.b64encode(data).decode()
                     node["encoding"] = "base64"
                 node["size"] = len(data) if not (redacted and not is_textual(node.get("mimeType", ""), data)) else 0
+                if which == "response":
+                    # Body emitted below is decoded; a stale Content-Encoding
+                    # header would make importers try to decompress it again.
+                    entry["response"]["headers"] = [
+                        h for h in (entry["response"].get("headers") or [])
+                        if str(h.get("name", "")).lower() != "content-encoding"]
             if redacted and node.get("text") and node.get("encoding") != "base64":
                 from recordweb.analyzer.redact import redact_text
                 node["text"] = redact_text(node["text"], node.get("mimeType", ""))
