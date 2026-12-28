@@ -1,0 +1,101 @@
+import io
+import json
+import zipfile
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from recordweb.bundle.writer import BundleWriter
+from recordweb.server import app as server_app
+from recordweb.server.app import create_app
+
+
+def _make_bundle(recordings: Path, name="sess1.record"):
+    w = BundleWriter(recordings / name, meta={"start_url": "http://orig/"})
+    w.append_entry({
+        "id": "1", "seq": 1, "startedDateTime": "t",
+        "request": {"method": "POST", "url": "http://orig/api/login",
+                    "headers": [{"name": "Authorization", "value": "Bearer tok-secret-99"}],
+                    "postData": {"mimeType": "application/json", "text": '{"token":"tok-secret-99"}'}},
+        "response": {"status": 200, "headers": [], "content": {"mimeType": "application/json"}},
+        "resourceType": "fetch"}, resp_body=b'{"token":"tok-secret-99"}')
+    w.finalize()
+    return recordings / name
+
+
+def test_index_and_empty_list(tmp_path):
+    client = TestClient(create_app(tmp_path))
+    assert "RecordWeb" in client.get("/").text
+    assert client.get("/api/bundles").json() == []
+
+
+def test_list_entries_catalog_redacted_by_default(tmp_path):
+    _make_bundle(tmp_path)
+    client = TestClient(create_app(tmp_path))
+    bundles = client.get("/api/bundles").json()
+    assert len(bundles) == 1 and bundles[0]["id"] == "sess1.record"
+    entries = client.get("/api/bundles/sess1.record/entries?kind=api").json()
+    assert len(entries) == 1
+    assert "tok-secret-99" not in json.dumps(entries)
+    cat = client.get("/api/bundles/sess1.record/catalog").json()
+    assert cat["endpoints"][0]["template"] == "/api/login"
+    detail = client.get("/api/bundles/sess1.record/entries/1").json()
+    assert detail["seq"] == 1
+    assert "tok-secret-99" not in json.dumps(detail)
+
+
+def test_export_formats_and_raw_opt_in(tmp_path):
+    _make_bundle(tmp_path)
+    client = TestClient(create_app(tmp_path))
+    curl = client.get("/api/bundles/sess1.record/export/curl?seq=1").text
+    assert "curl -X POST" in curl and "tok-secret-99" not in curl
+    raw = client.get("/api/bundles/sess1.record/export/curl?seq=1&redacted=false").text
+    assert "tok-secret-99" in raw
+    oa = client.get("/api/bundles/sess1.record/export/openapi").json()
+    assert "/api/login" in oa["paths"]
+    assert "tok-secret-99" not in json.dumps(oa)
+
+
+def test_record_start_stop_with_spawn_seam(tmp_path, monkeypatch):
+    calls = {}
+
+    class FakeProc:
+        pid = 4242
+        def poll(self): return None
+        def wait(self, timeout=None): return 0
+        def terminate(self): calls["terminated"] = True
+        def kill(self): calls["killed"] = True
+
+    def fake_spawn(recordings_dir, bundle_id, url):
+        calls["spawn"] = (bundle_id, url)
+        (recordings_dir / bundle_id).mkdir(parents=True, exist_ok=True)
+        return FakeProc()
+
+    monkeypatch.setattr(server_app, "_spawn_recorder", fake_spawn)
+    client = TestClient(create_app(tmp_path))
+    r = client.post("/api/record/start", json={"url": "http://orig/"})
+    assert r.status_code == 200
+    bundle_id = r.json()["id"]
+    assert calls["spawn"] == (bundle_id, "http://orig/")
+    r = client.post("/api/record/stop")
+    assert r.status_code == 200
+    assert (tmp_path / bundle_id / "STOP").exists()
+
+
+def test_import_zip_bundle(tmp_path):
+    src = _make_bundle(tmp_path / "src")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for p in src.rglob("*"):
+            if p.is_file():
+                z.write(p, f"sess1.record/{p.relative_to(src)}")
+    client = TestClient(create_app(tmp_path))
+    r = client.post("/api/bundles/import", files={"file": ("b.zip", buf.getvalue(), "application/zip")})
+    assert r.status_code == 200, r.text
+    assert client.get("/api/bundles/sess1.record/entries").json()[0]["seq"] == 1
+
+
+def test_unknown_bundle_404(tmp_path):
+    client = TestClient(create_app(tmp_path))
+    assert client.get("/api/bundles/nope.record/entries").status_code == 404
+    assert client.get("/api/bundles/../etc/passwd/entries").status_code in (404, 422)

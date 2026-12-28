@@ -1,0 +1,89 @@
+"""CLI: recordweb serve|record|replay|list|export"""
+import argparse
+import sys
+from pathlib import Path
+
+import uvicorn
+
+from recordweb.bundle.reader import read_bundle
+from recordweb.exporter.render import render_export
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="recordweb", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("serve", help="run the local web UI")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--recordings", default="recordings")
+
+    p = sub.add_parser("record", help="open a browser and record a session")
+    p.add_argument("--url", required=True)
+    p.add_argument("--bundle", required=True)
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--headed", action="store_true", default=True)
+    g.add_argument("--headless", action="store_true")
+
+    p = sub.add_parser("replay", help="serve a bundle offline as a mock API")
+    p.add_argument("bundle")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8766)
+    p.add_argument("--strict-sequence", action="store_true")
+
+    p = sub.add_parser("list", help="list recorded bundles")
+    p.add_argument("--recordings", default="recordings")
+
+    p = sub.add_parser("export", help="export a bundle or single entry")
+    p.add_argument("bundle")
+    p.add_argument("--format", required=True)
+    p.add_argument("--seq", type=int)
+    p.add_argument("--out")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--redacted", action="store_true", default=True)
+    g.add_argument("--raw", action="store_true")
+
+    args = ap.parse_args(argv)
+
+    if args.cmd == "serve":
+        from recordweb.server.app import create_app
+        uvicorn.run(create_app(args.recordings), host=args.host, port=args.port)
+    elif args.cmd == "record":
+        from recordweb.recorder.playwright_recorder import RecorderSession
+        rec = RecorderSession(Path(args.bundle), args.url, headed=not args.headless)
+        rec.start()
+        print(f"Recording into {args.bundle} -- close the browser, press Enter via STOP file, or Ctrl+C to stop.")
+        try:
+            rec.wait_until_stopped()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            rec.stop()
+        print(f"Saved bundle: {args.bundle}")
+    elif args.cmd == "replay":
+        from recordweb.replay.mock_server import ReplayConfig, create_app
+        cfg = ReplayConfig(strict_sequence=args.strict_sequence)
+        uvicorn.run(create_app(args.bundle, cfg), host=args.host, port=args.port)
+    elif args.cmd == "list":
+        root = Path(args.recordings)
+        if not root.exists():
+            print("(no recordings dir yet)")
+            return 0
+        for d in sorted(root.iterdir()):
+            if d.is_dir() and d.name.endswith(".record"):
+                b = read_bundle(d)
+                print(f"{d.name}  entries={b.manifest.get('stats', {}).get('entries', '?')}  {b.manifest.get('start_url', '')}")
+    elif args.cmd == "export":
+        bundle = read_bundle(args.bundle)
+        data, _media, _name = render_export(bundle, args.format, seq=args.seq,
+                                            redacted=not args.raw)
+        if args.out:
+            Path(args.out).write_bytes(data)
+            print(f"Wrote {args.out}")
+        else:
+            sys.stdout.buffer.write(data)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

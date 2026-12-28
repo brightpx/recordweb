@@ -1,0 +1,10 @@
+body{font-family:system-ui,sans-serif;margin:2rem;max-width:1100px}
+header h1{display:inline;margin-right:1rem}
+section{margin-top:1.5rem}
+table{border-collapse:collapse;width:100%}
+td,th{border-bottom:1px solid #ddd;padding:.3rem .5rem;text-align:left}
+tr[data-seq]{cursor:pointer}
+tr[data-seq]:hover{background:#f0f6ff}
+pre{background:#111;color:#eee;padding:1rem;overflow:auto;max-height:50vh}
+button{cursor:pointer}
+#import-title{font-size:.9em}
