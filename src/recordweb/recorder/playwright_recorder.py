@@ -61,11 +61,12 @@ def _cookies_from_header(headers: dict) -> list[dict]:
 class RecorderSession:
     def __init__(self, bundle_dir, start_url: str, headed: bool = True,
                  profile_dir=None, viewport=(1280, 800), rrweb: bool = False,
-                 cdp_url: str | None = None):
+                 cdp_url: str | None = None, collector: bool = True):
         self.root = Path(bundle_dir)
         self.start_url = start_url
         self.headed = headed
         self.rrweb = rrweb
+        self.collector = collector
         # When set, attach to an already-running normal Chrome (launched by
         # the user / `recordweb chrome`) via CDP instead of launching an
         # automated browser that many sites block.
@@ -78,6 +79,7 @@ class RecorderSession:
             "start_url": start_url,
             "browser": "external chrome via CDP" if cdp_url else "chromium (playwright)",
             "cdp_url": cdp_url or "",
+            "collector_injected": bool(collector and not cdp_url),
             "started_at": datetime.now(timezone.utc).isoformat(),
         })
         self._pw = None
@@ -113,12 +115,21 @@ class RecorderSession:
                 record_video_size={"width": self.viewport["width"], "height": self.viewport["height"]},
             )
             self.browser = None
-        try:
-            self.context.tracing.start(screenshots=True, snapshots=True)
-            self._tracing_started = True
-        except Exception:
-            self._tracing_started = False  # not available on attached contexts
-        self.context.add_init_script(_COLLECTOR)
+        # External (normal Chrome via CDP) mode: inject as little as
+        # possible. Playwright tracing and our collector both put JS into
+        # the page, which anti-bot checks on login flows can detect (e.g.
+        # POP MART rejecting the login request). Network capture via CDP
+        # events does not need either. Trade-off: no user-action timeline
+        # and no trace.zip in external mode.
+        self._collector_enabled = self.collector and not self._external
+        if not self._external:
+            try:
+                self.context.tracing.start(screenshots=True, snapshots=True)
+                self._tracing_started = True
+            except Exception:
+                self._tracing_started = False
+            if self._collector_enabled:
+                self.context.add_init_script(_COLLECTOR)
         if self.rrweb:
             if not _RRW_PTR.exists():
                 raise FileNotFoundError(f"rrweb vendor bundle missing: {_RRW_PTR}")

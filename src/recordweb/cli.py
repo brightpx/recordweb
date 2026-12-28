@@ -24,6 +24,8 @@ def main(argv=None) -> int:
     p.add_argument("--rrweb", action="store_true", help="also capture rrweb DOM session events")
     p.add_argument("--cdp", nargs="?", const="http://127.0.0.1:9222", default=None,
                    help="attach to a running Chrome via CDP (see `recordweb chrome`)")
+    p.add_argument("--no-collector", action="store_true",
+                   help="do not inject the in-page user-action collector (less detectable; no events.jsonl)")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--headed", action="store_true", default=True)
     g.add_argument("--headless", action="store_true")
@@ -45,6 +47,8 @@ def main(argv=None) -> int:
     p = sub.add_parser("mitm", help="record via mitmproxy (any browser/app through the proxy)")
     p.add_argument("--bundle", required=True)
     p.add_argument("--listen-port", type=int, default=8080)
+    p.add_argument("--ignore-hosts", default="",
+                   help="regex of hosts to tunnel WITHOUT decrypting (login still not recorded for those)")
 
     p = sub.add_parser("encrypt", help="encrypt a bundle with a passphrase")
     p.add_argument("bundle")
@@ -73,7 +77,8 @@ def main(argv=None) -> int:
     elif args.cmd == "record":
         from recordweb.recorder.playwright_recorder import RecorderSession
         rec = RecorderSession(Path(args.bundle), args.url, headed=not args.headless,
-                              rrweb=args.rrweb, cdp_url=args.cdp)
+                              rrweb=args.rrweb, cdp_url=args.cdp,
+                              collector=not args.no_collector)
         rec.start()
         print(f"Recording into {args.bundle} -- close the browser, press Enter via STOP file, or Ctrl+C to stop.")
         try:
@@ -118,8 +123,11 @@ def main(argv=None) -> int:
         env = {**os.environ, "RW_BUNDLE": str(Path(args.bundle))}
         print(f"mitmproxy listening on 127.0.0.1:{args.listen_port} -> {args.bundle}")
         print("Point your browser proxy at 127.0.0.1:%d and install the CA at http://mitm.it" % args.listen_port)
-        return subprocess.run([mitmdump, "-s", str(addon), "--listen-port", str(args.listen_port),
-                               "--listen-host", "127.0.0.1"], env=env).returncode
+        cmd = [mitmdump, "-s", str(addon), "--listen-port", str(args.listen_port),
+               "--listen-host", "127.0.0.1"]
+        if args.ignore_hosts:
+            cmd += ["--ignore-hosts", args.ignore_hosts]
+        return subprocess.run(cmd, env=env).returncode
     elif args.cmd in ("encrypt", "decrypt"):
         import os
         from recordweb.bundle.crypto import decrypt_bundle, encrypt_bundle

@@ -63,6 +63,10 @@ def test_cdp_attach_records_and_leaves_browser_running(base_url, tmp_path):
         rec = RecorderSession(root, base_url, headed=True, cdp_url=endpoint)
         rec.start()
         try:
+            # External/normal-browser mode must leave the page as untouched
+            # as possible: no Playwright tracing injection, no collector.
+            assert rec._tracing_started is False
+            assert rec.page.evaluate("typeof window.__rwInstalled") == "undefined"
             rec.page.click("#login"); rec.page.wait_for_timeout(500)
             rec.page.click("#order"); rec.page.wait_for_timeout(700)
         finally:
