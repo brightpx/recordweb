@@ -60,6 +60,49 @@ def test_matcher_ignores_rsc_query_param(tmp_path):
     assert hit is not None and hit["seq"] == 1
 
 
+def test_matcher_document_request_prefers_real_html_over_rsc(tmp_path):
+    """Next.js records RSC payloads (text/x-component) for client-side
+    navigations to the same path as full HTML documents. A document
+    request must never be served the RSC payload (browser shows raw text)."""
+    w = BundleWriter(tmp_path / "doc.record", meta={})
+    def e(seq, ct):
+        return {"id": str(seq), "seq": seq, "startedDateTime": "t",
+                "request": {"method": "GET", "url": "https://www.popmart.com/en-TH/user/login", "headers": []},
+                "response": {"status": 200, "headers": [{"name": "Content-Type", "value": ct}],
+                             "content": {"mimeType": ct.split(";")[0]}},
+                "resourceType": "fetch"}
+    w.append_entry(e(1, "text/x-component", ), resp_body=b'4:"$Sreact.fragment"\n5:"https://cdn/x.js"')
+    w.append_entry(e(2, "text/html; charset=utf-8"), resp_body=b"<!DOCTYPE html><html><body>login</body></html>")
+    w.finalize()
+    from recordweb.bundle.reader import read_bundle
+    bundle = read_bundle(tmp_path / "doc.record")
+    m = BundleMatcher(bundle)
+    hit = m.match("GET", "https://www.popmart.com/en-TH/user/login", {}, b"", resource_type="document")
+    assert hit["seq"] == 2
+    status, headers, body = m.serve(hit)
+    assert "html" in headers.get("Content-Type", "")
+    assert body.startswith(b"<!DOCTYPE")
+
+
+def test_default_start_url_picks_real_html_document(tmp_path):
+    w = BundleWriter(tmp_path / "doc.record", meta={})
+    w.append_entry({"id": "1", "seq": 1, "startedDateTime": "t",
+                    "request": {"method": "GET", "url": "https://www.popmart.com/en-TH/user/login", "headers": []},
+                    "response": {"status": 200, "headers": [{"name": "Content-Type", "value": "text/x-component"}],
+                                 "content": {"mimeType": "text/x-component"}},
+                    "resourceType": ""}, resp_body=b'4:"$Sreact.fragment"')
+    w.append_entry({"id": "2", "seq": 2, "startedDateTime": "t",
+                    "request": {"method": "GET", "url": "https://www.popmart.com/en-TH/user/authenticate", "headers": []},
+                    "response": {"status": 200, "headers": [{"name": "Content-Type", "value": "text/html"}],
+                                 "content": {"mimeType": "text/html"}},
+                    "resourceType": ""}, resp_body=b"<!DOCTYPE html><html>auth</html>")
+    w.finalize()
+    from recordweb.bundle.reader import read_bundle
+    from recordweb.replay.browser_replay import default_start_url
+    assert default_start_url(read_bundle(tmp_path / "doc.record")) == \
+        "https://www.popmart.com/en-TH/user/authenticate"
+
+
 def test_browser_replay_clickable_fixture_flow(base_url, tmp_path):
     """Record the fixture with the real recorder, then open the recorded
     page in a fresh browser and click through login/seats/order — all
