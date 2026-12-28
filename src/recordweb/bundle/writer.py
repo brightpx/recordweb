@@ -10,6 +10,23 @@ from recordweb import SCHEMA_VERSION
 from .blobstore import BlobStore
 
 
+def existing_max_seq(root) -> int:
+    """Highest seq already in entries.jsonl (0 if none) — for resuming a
+    stopped bundle without seq collisions."""
+    p = Path(root) / "entries.jsonl"
+    if not p.exists():
+        return 0
+    best = 0
+    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            best = max(best, int(json.loads(line).get("seq") or 0))
+        except Exception:
+            continue  # torn line from a kill
+    return best
+
+
 def _index_row(entry: dict) -> tuple:
     req = entry.get("request") or {}
     resp = entry.get("response") or {}

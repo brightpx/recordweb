@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
-from recordweb.bundle.writer import BundleWriter
+from recordweb.bundle.writer import BundleWriter, existing_max_seq
 
 
 def _headers(headers) -> list[dict]:
@@ -90,7 +90,9 @@ class BundleAddon:
         self.writer = BundleWriter(Path(bundle_dir), meta={
             "start_url": "", "source": "mitmproxy",
             "started_at": datetime.now(timezone.utc).isoformat()})
-        self._seq = 0
+        # Resume numbering when continuing an existing bundle (e.g. after
+        # stopping and restarting the proxy) instead of colliding at seq 1.
+        self._seq = existing_max_seq(Path(bundle_dir))
 
     def _next(self):
         self._seq += 1

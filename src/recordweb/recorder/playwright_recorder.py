@@ -17,7 +17,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 from playwright.sync_api import sync_playwright
 
-from recordweb.bundle.writer import BundleWriter
+from recordweb.bundle.writer import BundleWriter, existing_max_seq
 from .cdp_capture import CdpCapture
 
 _COLLECTOR = Path(__file__).with_name("collector.js").read_text(encoding="utf-8")
@@ -85,7 +85,7 @@ class RecorderSession:
         self._pw = None
         self.context = None
         self.page = None
-        self._seq = 0
+        self._seq = existing_max_seq(self.root)  # resume numbering on existing bundles
         self._lock = threading.Lock()
         self._pending: dict[int, dict] = {}
         self._cdp: CdpCapture | None = None
