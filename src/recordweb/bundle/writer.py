@@ -1,6 +1,7 @@
 """Incremental bundle writer: each entry hits disk immediately (crash-safe)."""
 import copy
 import json
+import os
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,6 +32,8 @@ class BundleWriter:
         (self.root / "dom").mkdir(exist_ok=True)
         self.blobs = BlobStore(self.root / "blobs")
         self.meta = dict(meta or {})
+        existing = self.root / "entries.jsonl"
+        self._count = len(existing.read_text(encoding="utf-8").splitlines()) if existing.exists() else 0
         self._seq = 0
         self._conn = sqlite3.connect(self.root / "index.sqlite")
         self._conn.execute(
@@ -41,7 +44,7 @@ class BundleWriter:
         )
         self._conn.commit()
         self.manifest_path = self.root / "manifest.json"
-        self._write_manifest(stats={"entries": 0})
+        self._write_manifest(stats={"entries": self._count})
 
     def _write_manifest(self, stats: dict | None = None):
         manifest = {
@@ -49,7 +52,7 @@ class BundleWriter:
             "created_at": self.meta.get("created_at") or datetime.now(timezone.utc).isoformat(),
             "app": {"name": "recordweb"},
             **self.meta,
-            "stats": stats or {"entries": self._seq},
+            "stats": stats or {"entries": self._count},
         }
         tmp = self.manifest_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -73,14 +76,18 @@ class BundleWriter:
         with open(self.root / "entries.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(e, ensure_ascii=False) + "\n")
             f.flush()
+            os.fsync(f.fileno())
+        self._count += 1
         self._conn.execute("INSERT OR REPLACE INTO entries VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", _index_row(e))
         self._conn.commit()
+        self._write_manifest()  # stats correct even if killed before finalize()
         return e.get("id") or ""
 
     def append_jsonl(self, name: str, obj: dict):
         with open(self.root / name, "a", encoding="utf-8") as f:
             f.write(json.dumps(obj, ensure_ascii=False, default=str) + "\n")
             f.flush()
+            os.fsync(f.fileno())
 
     def finalize(self):
         self._conn.commit()

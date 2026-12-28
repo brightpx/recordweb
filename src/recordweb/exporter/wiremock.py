@@ -6,7 +6,7 @@ from ._common import effective, is_textual
 from urllib.parse import urlsplit
 
 
-def to_wiremock(bundle, redacted=False) -> list[dict]:
+def to_wiremock(bundle, redacted=True) -> list[dict]:
     mappings = []
     for e in bundle.entries():
         view, _, resp_bytes = effective(e, redacted, bundle.blobs.get)
@@ -19,6 +19,8 @@ def to_wiremock(bundle, redacted=False) -> list[dict]:
             "response": {"status": resp.get("status") or 200,
                          "headers": {h["name"]: h["value"] for h in (resp.get("headers") or [])}},
         }
+        if view.get("truncated"):
+            mapping["response"]["_comment"] = "WARNING: recorded truncated (missing body parts)"
         if resp_bytes:
             mime = (resp.get("content") or {}).get("mimeType", "")
             if is_textual(mime, resp_bytes):

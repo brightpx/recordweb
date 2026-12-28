@@ -14,7 +14,8 @@
       tag: el.tagName.toLowerCase(),
       id: el.id || undefined,
       name: el.getAttribute("name") || undefined,
-      text: (el.innerText || el.value || "").trim().slice(0, 80) || undefined,
+      // innerText only — never el.value (could be a filled password field)
+      text: (el.innerText || "").trim().slice(0, 80) || undefined,
     };
   };
   document.addEventListener("click", (e) => send({ type: "click", ...describe(e.target) }), true);

@@ -1,5 +1,6 @@
 """Detect response values that flow into later requests (token/orderId/...)."""
 import json
+import re
 
 
 def _scalars(obj, prefix=""):
@@ -22,15 +23,23 @@ def _request_text(entry: dict, bundle) -> str:
     return "\n".join(str(p) for p in parts)
 
 
-def _worth_tracking(value) -> str | None:
+_MIME_LIKE = re.compile(r"^[\w.+-]+/[\w.+-]+(;.*)?$")
+_GENERIC_KEYS = {"status", "state", "type", "kind", "message", "result", "success", "content-type"}
+
+
+def _worth_tracking(value, key="") -> str | None:
     s = str(value)
     if isinstance(value, bool):
+        return None
+    if str(key).lower() in _GENERIC_KEYS:
         return None
     if len(s) < 4:
         return None
     if s.isdigit() and len(s) < 4:
         return None
     if s in {"true", "false", "null"}:
+        return None
+    if _MIME_LIKE.match(s):
         return None
     return s
 
@@ -40,15 +49,27 @@ def find_variables(bundle) -> list[dict]:
     texts = {e.get("seq"): _request_text(e, bundle) for e in entries}
     found: dict[tuple, dict] = {}
     for idx, entry in enumerate(entries):
+        # Sources: JSON body scalars + Set-Cookie/Location response headers
+        sources: list[tuple] = []
         raw = bundle.body_text(entry, "response")
-        if not raw:
-            continue
-        try:
-            parsed = json.loads(raw)
-        except Exception:
-            continue
-        for key, value in _scalars(parsed):
-            s = _worth_tracking(value)
+        if raw:
+            try:
+                sources += list(_scalars(json.loads(raw)))
+            except Exception:
+                pass
+        for h in ((entry.get("response") or {}).get("headers") or []):
+            lname = str(h.get("name", "")).lower()
+            val = str(h.get("value", ""))
+            if lname == "set-cookie":
+                for part in val.split(";"):
+                    part = part.strip()
+                    if "=" in part:
+                        n, v = part.split("=", 1)
+                        sources.append((n.strip(), v.strip()))
+            elif lname == "location":
+                sources.append(("location", val))
+        for key, value in sources:
+            s = _worth_tracking(value, key)
             if not s:
                 continue
             used = [e.get("seq") for e in entries[idx + 1:] if s in texts.get(e.get("seq"), "")]

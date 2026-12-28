@@ -1,10 +1,13 @@
 """Group recorded entries into endpoint templates and classify noise."""
 import re
-from urllib.parse import urlsplit
+
+from recordweb.analyzer.redact import redact_text
+from urllib.parse import unquote, urlsplit
 
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}$")
 _HEX = re.compile(r"^[0-9a-fA-F]{16,}$")
 _NUM = re.compile(r"^\d+$")
+_PREFIX_NUM = re.compile(r"^[A-Za-z]{1,12}[-_]\d{2,}$|^\d{2,}[-_][A-Za-z]{1,12}$")
 
 ANALYTICS_HINTS = ("analytics", "collect", "track", "telemetry", "beacon", "pixel", "gtag", "metrics")
 ASSET_TYPES = {"image", "script", "stylesheet", "font", "media"}
@@ -14,7 +17,8 @@ def normalize_path(url: str) -> str:
     path = urlsplit(url).path or "/"
     out = []
     for seg in path.split("/"):
-        if _NUM.match(seg) or _UUID.match(seg) or _HEX.match(seg):
+        seg = unquote(seg)
+        if _NUM.match(seg) or _UUID.match(seg) or _HEX.match(seg) or _PREFIX_NUM.match(seg):
             out.append("{id}")
         else:
             out.append(seg)
@@ -48,7 +52,7 @@ def build_catalog(bundle) -> dict:
         if g is None:
             g = {"method": key[0], "template": template, "kind": classify(e),
                  "count": 0, "statuses": {}, "first_seq": e.get("seq"), "last_seq": e.get("seq"),
-                 "example_url": req.get("url"), "seqs": []}
+                 "example_url": redact_text(req.get("url") or ""), "seqs": []}
             groups[key] = g
         g["count"] += 1
         g["last_seq"] = e.get("seq")

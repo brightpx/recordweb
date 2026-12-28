@@ -4,12 +4,13 @@ import json
 import socket
 import subprocess
 import sys
+import uuid
 import zipfile
 from datetime import datetime
 from pathlib import Path
 
 import uvicorn
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel
 
@@ -52,8 +53,18 @@ def create_app(recordings_dir) -> FastAPI:
     app = FastAPI(title="RecordWeb")
     state = {"recorder": None, "recorder_id": None, "replay": None, "replay_port": None}
 
+    @app.middleware("http")
+    async def _localhost_only(request: Request, call_next):
+        # DNS-rebinding guard: this API can read raw secrets and start
+        # recordings, so only serve browsers whose Host is local.
+        host = (request.headers.get("host") or "").rsplit(":", 1)[0].strip("[]").lower()
+        if host and host not in {"localhost", "127.0.0.1", "::1", "testserver"}:
+            return JSONResponse(status_code=403, content={"detail": "local Host only"})
+        return await call_next(request)
+
     def get_bundle(bundle_id: str):
-        if not bundle_id or "/" in bundle_id or "\\" in bundle_id or ".." in bundle_id:
+        if not bundle_id or "/" in bundle_id or "\\" in bundle_id or ".." in bundle_id \
+                or not bundle_id.endswith(".record"):
             raise HTTPException(404, "bundle not found")
         root = recordings / bundle_id
         if not root.is_dir():
@@ -88,6 +99,12 @@ def create_app(recordings_dir) -> FastAPI:
                             "start_url": b.manifest.get("start_url"),
                             "stats": b.manifest.get("stats", {})})
         return out
+
+    @app.get("/api/bundles/{bundle_id}")
+    def bundle_detail(bundle_id: str):
+        bundle = get_bundle(bundle_id)
+        return {"id": bundle_id, "manifest": bundle.manifest,
+                "entries_count": len(bundle.entries())}
 
     @app.get("/api/bundles/{bundle_id}/entries")
     def list_entries(bundle_id: str, kind: str | None = None, q: str | None = None,
@@ -136,7 +153,7 @@ def create_app(recordings_dir) -> FastAPI:
         proc = state.get("recorder")
         if proc is not None and proc.poll() is None:
             raise HTTPException(409, "a recording is already running")
-        bundle_id = "sess-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".record"
+        bundle_id = "sess-" + datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6] + ".record"
         state["recorder"] = _spawn_recorder(recordings, bundle_id, body.url)
         state["recorder_id"] = bundle_id
         return {"id": bundle_id, "pid": getattr(state["recorder"], "pid", None)}
@@ -197,16 +214,23 @@ def create_app(recordings_dir) -> FastAPI:
             target_id = next(iter(tops))
             strip = target_id + "/"
         else:
-            target_id = "imported-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".record"
+            target_id = "imported-" + datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6] + ".record"
             strip = ""
-        target = recordings / target_id
-        if target.exists():
+        target = (recordings / target_id).resolve()
+        if (recordings / target_id).exists():
             raise HTTPException(409, f"bundle {target_id} already exists")
+        # Validate EVERY member against the target bundle dir BEFORE writing
+        # anything, so a bad zip leaves nothing (and no sibling) behind.
+        planned = []
         for name in members:
             rel = name[len(strip):] if strip and name.startswith(strip) else name
-            dest = (target / rel).resolve()
-            if recordings.resolve() not in dest.parents and dest != recordings:
+            if not rel or rel.startswith(("/", "\\")) or ":" in rel.split("/")[0]:
                 raise HTTPException(400, f"unsafe path in zip: {name}")
+            dest = (target / rel).resolve()
+            if dest != target and target not in dest.parents:
+                raise HTTPException(400, f"unsafe path in zip: {name}")
+            planned.append((name, dest))
+        for name, dest in planned:
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(zf.read(name))
         return {"id": target_id}

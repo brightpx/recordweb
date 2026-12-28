@@ -17,9 +17,13 @@ class Bundle:
             self._entries = []
             p = self.root / "entries.jsonl"
             if p.exists():
-                for line in p.read_text(encoding="utf-8").splitlines():
-                    if line.strip():
+                for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if not line.strip():
+                        continue
+                    try:
                         self._entries.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        continue  # torn last line from a kill: skip, keep the rest
             self._entries.sort(key=lambda e: e.get("seq") or 0)
         return list(self._entries)
 
@@ -41,7 +45,15 @@ class Bundle:
         p = self.root / name
         if not p.exists():
             return []
-        return [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]
+        out = []
+        for l in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not l.strip():
+                continue
+            try:
+                out.append(json.loads(l))
+            except json.JSONDecodeError:
+                continue
+        return out
 
 
 def read_bundle(root) -> Bundle:

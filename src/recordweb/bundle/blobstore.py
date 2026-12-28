@@ -1,8 +1,11 @@
 """Content-addressed blob storage: every body stored once, binary-safe."""
 import hashlib
 import os
+import re
 import tempfile
 from pathlib import Path
+
+_DIGEST = re.compile(r"^[0-9a-f]{64}$")
 
 
 class BlobStore:
@@ -11,6 +14,8 @@ class BlobStore:
         self.root.mkdir(parents=True, exist_ok=True)
 
     def path_for(self, digest: str) -> Path:
+        if not _DIGEST.match(str(digest)):
+            raise ValueError(f"invalid blob digest: {digest!r}")
         return self.root / digest[:2] / digest
 
     def put(self, data: bytes) -> str:
@@ -38,4 +43,7 @@ class BlobStore:
         return self.path_for(digest).read_bytes()
 
     def exists(self, digest: str) -> bool:
-        return self.path_for(digest).exists()
+        try:
+            return self.path_for(digest).exists()
+        except ValueError:
+            return False

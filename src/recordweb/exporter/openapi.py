@@ -19,7 +19,7 @@ def _infer(value):
     if isinstance(value, float):
         return {"type": "number"}
     if value is None:
-        return {"nullable": True}
+        return {"type": "null"}  # OpenAPI 3.1 (3.0's "nullable" is invalid here)
     return {"type": "string"}
 
 
@@ -69,7 +69,12 @@ def to_openapi(bundle, redacted=True) -> dict:
                 params.append({"name": hn, "in": "header", "required": False,
                                "schema": {"type": "string"}})
             if params:
-                op["parameters"] = params
+                seen, uniq = set(), []
+                for p in params:
+                    key = (p["name"], p["in"])
+                    if key not in seen:
+                        seen.add(key); uniq.append(p)
+                op["parameters"] = uniq
             if g["method"].upper() in ("POST", "PUT", "PATCH") and not op.get("requestBody"):
                 mime, content = _example_schema(bundle, e, "request", redacted)
                 if content:

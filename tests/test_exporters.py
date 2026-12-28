@@ -65,4 +65,4 @@ def test_collections_from_bundle(tmp_path):
     assert wm[0]["request"]["method"] == "POST"
     assert "urlPattern" in wm[0]["request"]
     assert wm[0]["response"]["status"] == 201
-    assert wm[0]["response"]["body"] == '{"orderId":"ORD-918273"}'
+    assert json.loads(wm[0]["response"]["body"]) == {"orderId": "ORD-918273"}

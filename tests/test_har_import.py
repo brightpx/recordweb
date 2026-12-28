@@ -34,7 +34,7 @@ HAR = {
             "startedDateTime": "2026-12-28T10:00:02Z", "time": 1,
             "request": {"method": "GET", "url": "http://x/stream", "headers": [], "queryString": []},
             "response": {"status": 200, "headers": [], "cookies": [],
-                         "content": {"mimeType": "text/event-stream", "size": 0}},
+                         "content": {"mimeType": "text/event-stream", "size": -1}},
         },
     ]}
 }

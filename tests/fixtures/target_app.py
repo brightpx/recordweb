@@ -62,6 +62,12 @@ def create_app() -> FastAPI:
             raise HTTPException(401, "missing token")
         return {"orderId": "ORD-918273", "seat": body.get("seat"), "status": "confirmed"}
 
+    @app.get("/api/slow")
+    def slow(ms: int = 3000):
+        import time as _t
+        _t.sleep(ms / 1000)
+        return {"slow": True}
+
     @app.get("/img/logo.png")
     def logo():
         from fastapi.responses import Response

@@ -38,10 +38,11 @@ def har_to_entries(har: dict):
                     if "=" in part:
                         n, v = part.split("=", 1)
                         cookies.append({"name": n.strip(), "value": v.strip()})
-        truncated = resp_body is None and content.get("size", 0) != 0
-        # size==0 with no text is a legit empty body; missing text with unknown size = truncated
-        if "text" not in content and content:
-            truncated = resp_body is None
+        # Truncated = we know a body should exist but have no bytes for it.
+        # size==0 with no text is a legit empty body; missing text with
+        # unknown/nonzero size = truncated. Same logic for the request side.
+        resp_trunc = resp_body is None and content.get("size", 0) != 0
+        req_trunc = bool(pd) and req_bytes is None and (pd.get("text") is None)
         entries.append({
             "id": str(uuid.uuid4()),
             "seq": i,
@@ -68,7 +69,7 @@ def har_to_entries(har: dict):
             "serverIPAddress": e.get("serverIPAddress", ""),
             "resourceType": e.get("_resourceType") or e.get("resourceType") or "",
             "fromServiceWorker": bool(e.get("_fromServiceWorker", False)),
-            "truncated": truncated and resp_body is None,
+            "truncated": bool(resp_trunc or req_trunc),
         })
         bodies.append({"request": req_bytes, "response": resp_body})
     return entries, bodies

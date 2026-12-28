@@ -75,8 +75,12 @@ def main(argv=None) -> int:
                 print(f"{d.name}  entries={b.manifest.get('stats', {}).get('entries', '?')}  {b.manifest.get('start_url', '')}")
     elif args.cmd == "export":
         bundle = read_bundle(args.bundle)
-        data, _media, _name = render_export(bundle, args.format, seq=args.seq,
-                                            redacted=not args.raw)
+        try:
+            data, _media, _name = render_export(bundle, args.format, seq=args.seq,
+                                                redacted=not args.raw)
+        except (ValueError, KeyError) as exc:
+            print(f"export failed: {exc}", file=sys.stderr)
+            return 2
         if args.out:
             Path(args.out).write_bytes(data)
             print(f"Wrote {args.out}")

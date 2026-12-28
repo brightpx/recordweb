@@ -53,6 +53,8 @@ class RecorderSession:
         self._lock = threading.Lock()
         self._pending: dict[int, dict] = {}
         self._cdp: CdpCapture | None = None
+        self._cdps: list = []
+        self._bound_pages: set[int] = set()
         self._shot = 0
         self.stopped = False
 
@@ -75,15 +77,7 @@ class RecorderSession:
         self.context.add_init_script(_COLLECTOR)
         self.context.on("page", self._bind_page)
         self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
-        if self.page not in self.context.pages:
-            self._bind_page(self.page)
-        self._bind_page(self.page)
-        try:
-            cdp = self.context.new_cdp_session(self.page)
-            self._cdp = CdpCapture(cdp, on_event=lambda e: self.writer.append_jsonl("cdp.jsonl", e))
-            self._cdp.enable()
-        except Exception:
-            self._cdp = None
+        self._bind_page(self.page)  # guarded against double-binding inside
         try:
             self.page.goto(self.start_url, wait_until="load", timeout=30000)
         except Exception:
@@ -95,7 +89,29 @@ class RecorderSession:
             self._seq += 1
             return self._seq
 
+    def _attach_cdp(self, page):
+        try:
+            cap = CdpCapture(self.context.new_cdp_session(page),
+                             on_event=lambda e: self.writer.append_jsonl("cdp.jsonl", e))
+            cap.enable()
+            self._cdps.append(cap)
+            if self._cdp is None:
+                self._cdp = cap
+        except Exception:
+            pass
+
+    def _cdp_try_body(self, url):
+        for cap in reversed(self._cdps):
+            body = cap.try_get_body(url)
+            if body is not None:
+                return body
+        return None
+
     def _bind_page(self, page):
+        if id(page) in self._bound_pages:
+            return
+        self._bound_pages.add(id(page))
+        self._attach_cdp(page)
         page.on("request", lambda r: self._on_request(page, r))
         page.on("response", lambda r: self._on_response(r))
         page.on("requestfinished", lambda r: self._on_finished(r, failed=False))
@@ -116,9 +132,10 @@ class RecorderSession:
             "id": str(uuid.uuid4()), "seq": self._next_seq(),
             "startedDateTime": datetime.now(timezone.utc).isoformat(),
             "started_offset_ms": int(time.time() * 1000),
+            "_t0": time.monotonic(),
             "request": {"method": req.method, "url": req.url,
                         "httpVersion": "",
-                        "headers": [{"name": k, "value": v} for k, v in headers.items()],
+                        "headers": _headers_array(req),
                         "cookies": _cookies_from_header(headers),
                         "queryString": [{"name": k, "value": v} for k, v in parse_qsl(urlsplit(req.url).query)],
                         "postData": pd},
@@ -134,37 +151,80 @@ class RecorderSession:
         if st is not None:
             st["_resp"] = resp
 
+    def _write_entry(self, st, req_body, resp_body):
+        st.pop("_t0", None)
+        try:
+            self.writer.append_entry(st, req_body=req_body, resp_body=resp_body)
+        except Exception as exc:  # never kill a one-shot recording, but never silent
+            import sys
+            print(f"recordweb: failed to write entry seq={st.get('seq')}: {exc}", file=sys.stderr)
+            try:
+                self.writer.append_jsonl("errors.jsonl",
+                                         {"seq": st.get("seq"), "error": str(exc)})
+            except Exception:
+                pass
+
     def _on_finished(self, req, failed: bool):
         st = self._pending.pop(id(req), None)
         if st is None:
             return
         resp = st.pop("_resp", None)
         req_body = st.pop("_req_body", None)
+        t0 = st.pop("_t0", None)
         resp_body, truncated = None, False
         response = None
         if resp is not None:
             try:
                 resp_body = resp.body()
+                for cap in self._cdps:  # consume stale CDP ids for this URL
+                    cap.discard(req.url)
             except Exception:
                 truncated = True
-                if self._cdp:
-                    resp_body = self._cdp.try_get_body(req.url)
-                    truncated = resp_body is None
+                resp_body = self._cdp_try_body(req.url)
+                truncated = resp_body is None
             headers = resp.headers
-            response = {"status": resp.status, "statusText": resp.ok and "OK" or "",
-                        "httpVersion": "", "headers": [{"name": k, "value": v} for k, v in headers.items()],
+            response = {"status": resp.status, "statusText": getattr(resp, "status_text", "") or "",
+                        "httpVersion": "", "headers": _headers_array(resp),
                         "cookies": [], "redirectURL": resp.header_value("location") or "",
                         "content": {"mimeType": (headers.get("content-type") or "").split(";")[0].strip(),
                                     "size": len(resp_body) if resp_body is not None else 0}}
+        else:
+            truncated = True  # failed before response / SW-served: say so, never silent
         st.update({"response": response, "truncated": truncated,
-                   "duration_ms": None,
+                   "duration_ms": round((time.monotonic() - t0) * 1000, 1) if t0 else None,
                    "serverIPAddress": ""})
         if failed:
             st["error"] = req.failure or "requestfailed"
-        try:
-            self.writer.append_entry(st, req_body=req_body, resp_body=resp_body)
-        except Exception:
-            pass  # a single broken entry must never kill a one-shot recording
+        self._write_entry(st, req_body, resp_body)
+
+    def _flush_pending(self):
+        """Write truncated stubs for requests still in flight at stop
+        (SSE/long-polling/slow requests must not vanish silently)."""
+        for key, st in list(self._pending.items()):
+            resp = st.pop("_resp", None)
+            req_body = st.pop("_req_body", None)
+            t0 = st.pop("_t0", None)
+            resp_body = None
+            if resp is not None:
+                try:
+                    resp_body = resp.body()
+                except Exception:
+                    resp_body = None
+            truncated = resp_body is None
+            response = None
+            if resp is not None:
+                headers = resp.headers
+                response = {"status": resp.status,
+                            "statusText": getattr(resp, "status_text", "") or "",
+                            "httpVersion": "", "headers": _headers_array(resp),
+                            "cookies": [], "redirectURL": resp.header_value("location") or "",
+                            "content": {"mimeType": (headers.get("content-type") or "").split(";")[0].strip(),
+                                        "size": len(resp_body) if resp_body is not None else 0}}
+            st.update({"response": response, "truncated": truncated,
+                       "duration_ms": round((time.monotonic() - t0) * 1000, 1) if t0 else None,
+                       "serverIPAddress": "", "in_flight_at_stop": True})
+            self._write_entry(st, req_body, resp_body)
+        self._pending.clear()
 
     def _on_console(self, msg):
         text = msg.text
@@ -178,10 +238,18 @@ class RecorderSession:
                                   {"type": msg.type, "text": text, "location": str(msg.location)})
 
     def _on_ws(self, ws):
-        ws.on("framesent", lambda f: self.writer.append_jsonl(
-            "ws.jsonl", {"url": ws.url, "direction": "sent", "payload": str(f)}))
-        ws.on("framereceived", lambda f: self.writer.append_jsonl(
-            "ws.jsonl", {"url": ws.url, "direction": "received", "payload": str(f)}))
+        def record(direction, frame):
+            row = {"url": ws.url, "direction": direction,
+                   "t": datetime.now(timezone.utc).isoformat()}
+            if isinstance(frame, (bytes, bytearray)):
+                import base64
+                row["payload_b64"] = base64.b64encode(bytes(frame)).decode()
+                row["payload_encoding"] = "base64"
+            else:
+                row["payload"] = str(frame)
+            self.writer.append_jsonl("ws.jsonl", row)
+        ws.on("framesent", lambda f: record("sent", f))
+        ws.on("framereceived", lambda f: record("received", f))
 
     def _on_navigated(self, page, frame):
         try:
@@ -195,17 +263,25 @@ class RecorderSession:
             pass
 
     def wait_until_stopped(self, poll_interval=0.5):
-        """Block until STOP file appears or all pages close (CLI interactive use)."""
+        """Block until STOP file appears or all pages close (CLI interactive use).
+
+        Critical: with the sync API, request/response events are only
+        dispatched while the main thread makes a sync API call. A plain
+        time.sleep() loop would silently drop *every* completed entry if
+        the process is killed/download-crashes mid-flow (the one-shot
+        case). page.wait_for_timeout() pumps the event loop instead.
+        """
         stop_file = self.root / "STOP"
         while not self.stopped:
             if stop_file.exists():
                 break
             try:
-                if not self.context.pages:
+                pages = self.context.pages
+                if not pages:
                     break
+                pages[0].wait_for_timeout(int(poll_interval * 1000))
             except Exception:
                 break
-            time.sleep(poll_interval)
 
     def request_stop(self):
         (self.root / "STOP").write_text("stop", encoding="utf-8")
@@ -214,6 +290,7 @@ class RecorderSession:
         if self.stopped:
             return
         self.stopped = True
+        self._flush_pending()
         try:
             snapshot = self.page.evaluate(
                 """() => ({url: location.href,
@@ -255,6 +332,15 @@ class RecorderSession:
     def __exit__(self, *exc):
         self.stop()
         return False
+
+
+def _headers_array(obj) -> list[dict]:
+    """Preserve duplicate headers (Playwright .headers dict collapses them)."""
+    try:
+        arr = obj.headers_array
+        return [{"name": h["name"], "value": h["value"]} for h in arr]
+    except Exception:
+        return [{"name": k, "value": v} for k, v in (obj.headers or {}).items()]
 
 
 def _is_textual(mime: str) -> bool:

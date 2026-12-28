@@ -30,6 +30,13 @@ class CdpCapture:
         except Exception:
             pass
 
+    def discard(self, url: str):
+        """Drop the oldest queued requestId for url (its body was already
+        captured via Playwright), so a later fallback never pops a stale id."""
+        q = self._by_url.get(url)
+        if q:
+            q.popleft()
+
     def try_get_body(self, url: str) -> bytes | None:
         try:
             q = self._by_url.get(url)
