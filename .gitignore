@@ -1,0 +1,8 @@
+.venv/
+recordings/
+exports/
+.superpowers/
+__pycache__/
+*.pyc
+.pytest_cache/
+spike/
