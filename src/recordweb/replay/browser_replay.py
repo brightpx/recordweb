@@ -9,7 +9,7 @@ scored by host, cookie agreement, body agreement, query agreement and
 forward progression through the recorded timeline.
 """
 import json
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
 from playwright.sync_api import sync_playwright
 
@@ -32,6 +32,94 @@ def _parse_cookies(value: str) -> dict:
 
 def _lower_headers(headers: dict) -> dict:
     return {str(k).lower(): v for k, v in (headers or {}).items()}
+
+
+def _cors_allow_headers(lower_headers: dict, origin: str | None = None) -> dict:
+    """CORS headers that let a localhost page use recorded cross-origin
+    API responses (echo the request's origin/method/headers)."""
+    return {
+        "Access-Control-Allow-Origin": origin or lower_headers.get("origin", "*"),
+        "Access-Control-Allow-Credentials": "true",
+        "Access-Control-Allow-Methods": lower_headers.get(
+            "access-control-request-method", "GET,POST,PUT,PATCH,DELETE,OPTIONS"),
+        "Access-Control-Allow-Headers": lower_headers.get(
+            "access-control-request-headers", "Content-Type, Authorization"),
+        "Vary": "Origin",
+    }
+
+
+def _set_cookie_to_add(value: str, request_url: str, rewrite_domain: bool = False):
+    """Parse a Set-Cookie header value into a Playwright add_cookies dict.
+
+    route.fulfill headers are a dict (one value per name), so multiple
+    Set-Cookie headers collapse and session cookies get lost. Setting
+    cookies directly via context.add_cookies avoids that; in localhost
+    mode the Domain is rewritten to the API host so the browser actually
+    sends the cookie on subsequent cross-origin API calls."""
+    from email.utils import parsedate_to_datetime
+    parts = [p.strip() for p in (value or "").split(";") if p.strip()]
+    if not parts or "=" not in parts[0]:
+        return None
+    name, val = parts[0].split("=", 1)
+    cookie = {"name": name.strip(), "value": val.strip(), "path": "/"}
+    host = urlsplit(request_url).hostname or ""
+    for attr in parts[1:]:
+        if "=" in attr:
+            k, v = attr.split("=", 1)
+            k = k.strip().lower(); v = v.strip()
+            if k == "domain":
+                cookie["domain"] = v.lstrip(".")
+            elif k == "path":
+                cookie["path"] = v or "/"
+            elif k == "expires":
+                try:
+                    cookie["expires"] = parsedate_to_datetime(v).timestamp()
+                except Exception:
+                    pass
+            elif k == "samesite":
+                cookie["sameSite"] = v.capitalize()
+        else:
+            flag = attr.strip().lower()
+            if flag == "httponly":
+                cookie["httpOnly"] = True
+            elif flag == "secure":
+                cookie["secure"] = True
+    if rewrite_domain or "domain" not in cookie:
+        cookie["domain"] = host
+    return cookie
+
+
+def _signin_entry(bundle: Bundle):
+    for e in bundle.entries():
+        req = e.get("request") or {}
+        if req.get("method", "").upper() == "POST" and \
+                (req.get("url", "").rstrip("/").endswith("/sign-in/email")):
+            return e
+    return None
+
+
+def _recorded_account_email(bundle: Bundle) -> str | None:
+    """Account email from the recorded sign-in request, if any. Used only
+    to seed the site's own step1->step2 handoff (see BrowserReplaySession)."""
+    for e in bundle.entries():
+        req = e.get("request") or {}
+        if req.get("method", "").upper() != "POST":
+            continue
+        if not (req.get("url", "").rstrip("/").endswith("/sign-in/email")):
+            continue
+        body = bundle.blob_for(e, "request")
+        if not body:
+            text = ((req.get("postData") or {}).get("text")) or ""
+            body = text.encode()
+        try:
+            data = json.loads(body)
+        except Exception:
+            continue
+        for key in ("email", "account"):
+            value = data.get(key) if isinstance(data, dict) else None
+            if isinstance(value, str) and value:
+                return value
+    return None
 
 
 class _Cand:
@@ -79,10 +167,16 @@ class BundleMatcher:
             s += 3
         equal = sum(1 for k, v in cand.cookies.items() if cookies.get(k) == v)
         s += 4 * equal
-        if cand.cookies and cookies and equal == 0:
-            s -= 4
-        if not cand.cookies and not cookies:
-            s += 1
+        # Presence vs absence of cookies is the reliable pre/post-login
+        # signal: recorded post-login requests may carry unrelated cookies
+        # (analytics etc.) while the replay browser sends the session
+        # cookie under different names/hosts — penalising name mismatch
+        # would wrongly pick the pre-login response. Bonus for exact
+        # name=value pairs above still rewards true cookie continuity.
+        if bool(cand.cookies) == bool(cookies):
+            s += 3
+        else:
+            s -= 3
         if cand.req_body and body:
             if cand.req_body == body:
                 s += 10
@@ -119,6 +213,19 @@ class BundleMatcher:
             html_cands = [c for c in cands if c.is_html]
             if html_cands:
                 cands = html_cands
+            else:
+                # No full HTML document was recorded for this path (hard
+                # navigation to a client-routed page). Boot the app shell
+                # from another recorded HTML document of the same host
+                # instead of showing raw flight text; the app's client
+                # router then takes over from the current URL.
+                shell = [c for c in self._cands if c.is_html and c.host == host
+                         and (c.entry.get("request") or {}).get("method", "").upper() == method.upper()]
+                if not shell:
+                    shell = [c for c in self._cands if c.is_html
+                             and (c.entry.get("request") or {}).get("method", "").upper() == method.upper()]
+                if shell:
+                    cands = shell
         if not cands:
             self.missed += 1
             self.unmatched.add(urlsplit(url)._replace(query="").geturl())
@@ -142,6 +249,11 @@ class BundleMatcher:
             if name.lower() in DROP_HEADERS:
                 continue
             value = str(h.get("value", ""))
+            if rewrite_for_localhost and name.lower().startswith("access-control-"):
+                # Recorded CORS headers name the original origin; the route
+                # handler re-adds correct ones for the localhost origin.
+                # Duplicated/mismatched ACAO makes browsers block responses.
+                continue
             if rewrite_for_localhost and name.lower() == "set-cookie":
                 # A Domain=popmart.com cookie is rejected on a localhost
                 # origin; keep the cookie, drop only its Domain attribute.
@@ -188,12 +300,32 @@ class BrowserReplaySession:
     recorded page; nothing reaches the network."""
 
     def __init__(self, bundle_root, start_url: str | None = None, headed: bool = True,
-                 localhost_port: int | None = 8766):
+                 localhost_port: int | None = 8766, seed_account: bool = True):
+        self.seed_account = seed_account
         self.bundle = bundle_root if isinstance(bundle_root, Bundle) else read_bundle(bundle_root)
         self.matcher = BundleMatcher(self.bundle)
         self.start_url = start_url or default_start_url(self.bundle)
         self.headed = headed
         self.localhost_port = localhost_port
+        self._context = None
+        self._seed_email = _recorded_account_email(self.bundle) if seed_account else None
+        if seed_account:
+            # Prime the matcher timeline to just before the recorded
+            # sign-in, and carry account=<email> in the start URL — the
+            # same handoff state the original step1->step2 navigation had.
+            # Without this, fresh-session get-session calls resolve to the
+            # pre-login (empty) session and the app never unlocks login.
+            signin = _signin_entry(self.bundle)
+            if signin is not None:
+                self.matcher.last_seq = max(self.matcher.last_seq,
+                                            int(signin.get("seq") or 0) - 1)
+            if self._seed_email and "/authenticate" in urlsplit(self.start_url).path:
+                parsed = urlsplit(self.start_url)
+                qs = dict(parse_qsl(parsed.query))
+                if "account" not in qs:
+                    qs["account"] = self._seed_email
+                    self.start_url = urlunsplit((parsed.scheme, parsed.netloc, parsed.path,
+                                                 urlencode(qs), parsed.fragment))
         if localhost_port:
             # Serve under a localhost origin (address bar shows 127.0.0.1);
             # route interception still fulfills every recorded host.
@@ -210,7 +342,20 @@ class BrowserReplaySession:
         self._pw = sync_playwright().start()
         self.browser = self._pw.chromium.launch(headless=not self.headed)
         context = self.browser.new_context(viewport={"width": 1280, "height": 900})
+        self._context = context
         context.route("**/*", self._handle_route)
+        if self.seed_account:
+            # POP MART's login is two steps: step 1 (enter email) stores the
+            # account in sessionStorage['popmart.web.pendingAssistCode'];
+            # step 2 (authenticate, the page recorded as a full document)
+            # reads it to unlock the password field. A fresh replay browser
+            # has no such entry, so the page is a dead end. Seed exactly
+            # that handoff value from the recorded sign-in request.
+            email = self._seed_email or _recorded_account_email(self.bundle)
+            if email:
+                context.add_init_script(
+                    "try{sessionStorage.setItem('popmart.web.pendingAssistCode',"
+                    + json.dumps(email) + ")}catch(e){}")
         try:
             context.route_web_socket("**/*", lambda ws: ws.close())
         except Exception:
@@ -227,6 +372,14 @@ class BrowserReplaySession:
         if req.url.startswith(("data:", "blob:", "about:")):
             route.continue_()
             return
+        lower = _lower_headers(req.headers)
+        origin = lower.get("origin")
+        if self.localhost_port is not None and req.method.upper() == "OPTIONS" and origin:
+            # Synthesize CORS preflight locally: recorded responses name the
+            # original origin and lack allow-headers for localhost, which
+            # would block the actual cross-origin API request in-browser.
+            route.fulfill(status=204, headers=_cors_allow_headers(lower, origin), body=b"")
+            return
         entry = self.matcher.match(req.method, req.url, req.headers,
                                     req.post_data_buffer or b"",
                                     resource_type=req.resource_type)
@@ -235,14 +388,24 @@ class BrowserReplaySession:
             return
         status, headers, body = self.matcher.serve(
             entry, rewrite_for_localhost=self.localhost_port is not None)
-        if self.localhost_port is not None:
-            # Cross-origin (absolute recorded URLs) calls from the localhost
-            # page need CORS permission the recorded response never granted.
-            origin = _lower_headers(req.headers).get("origin")
-            if origin:
-                headers["Access-Control-Allow-Origin"] = origin
-                headers["Access-Control-Allow-Credentials"] = "true"
-                headers["Vary"] = "Origin"
+        if self.localhost_port is not None and origin:
+            headers.update(_cors_allow_headers(lower, origin))
+        # fulfill() headers are a dict (duplicates collapse), so Set-Cookie
+        # from the recorded response can lose the session cookie. Set the
+        # cookies directly on the context instead and drop them from the
+        # fulfilled headers.
+        if self._context is not None:
+            cookies = [_set_cookie_to_add(str(h.get("value", "")), req.url,
+                                          rewrite_domain=self.localhost_port is not None)
+                       for h in ((entry.get("response") or {}).get("headers") or [])
+                       if str(h.get("name", "")).lower() == "set-cookie"]
+            cookies = [c for c in cookies if c]
+            if cookies:
+                try:
+                    self._context.add_cookies(cookies)
+                    headers = {k: v for k, v in headers.items() if k.lower() != "set-cookie"}
+                except Exception:
+                    pass  # keep Set-Cookie in fulfilled response as fallback
         try:
             route.fulfill(status=status, headers=headers, body=body)
         except Exception:

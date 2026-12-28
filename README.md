@@ -133,6 +133,11 @@ python -m recordweb decrypt rr.zip.enc --out recordings/restored
 
 - หน้า rrweb player ใช้ `Replayer` เมื่อ bundle มีให้ (ไฟล์ vendor เป็น rrweb v1
   สำหรับบันทึก) — ขาดตัวนั้นจะแสดงจำนวน events แทนภาพ replay
+- Browser replay ของ SPA (เช่น Next.js) อาจไม่เปลี่ยนหน้าตาม client-side
+  navigation ทุกครั้ง เพราะ RSC payload ผูกกับ router state ตอนบันทึก —
+  หน้าเว็บที่บันทึกเป็นเอกสารเต็มจะแสดงเหมือนจริง และ login flow ถูก prime
+  ให้ข้าม state ของ step แรกให้แล้ว แต่บางการเปลี่ยนหน้าต้อง hard-navigate
+  (พิมพ์ path ในแถบ address ของหน้าต่าง replay) แทนการคลิก
 - OpenAPI ที่สร้างเป็น *ร่างจากการอนุมานตัวอย่างจริง* ต้องตรวจทานก่อนใช้จริง
 
 ## พัฒนา / ทดสอบ

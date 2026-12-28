@@ -24,6 +24,7 @@ def _auth_bundle(tmp_path):
                            "postData": {"mimeType": "application/json"} if req_body else None},
                "response": {"status": status,
                             "headers": [{"name": "Content-Type", "value": "application/json"},
+                                        {"name": "Access-Control-Allow-Origin", "value": "https://www.popmart.com"},
                                         {"name": "Set-Cookie", "value": "sess=abc123; Path=/"}],
                             "content": {"mimeType": "application/json"}},
                "resourceType": "fetch"}
@@ -46,6 +47,17 @@ def test_matcher_uses_cookie_and_progression_for_session(tmp_path):
     assert signin["seq"] == 2
     post = m.match("GET", f"{API}/api/auth/get-session", {"cookie": "sess=abc123"}, b"")
     assert post["seq"] == 3  # cookie from recorded sign-in -> logged-in response
+
+
+def test_matcher_cookie_presence_distinguishes_session_state(tmp_path):
+    """Recorded post-login requests may carry unrelated cookies while the
+    replay browser sends the session cookie under a different name/host —
+    presence vs absence of any cookie is the reliable pre/post signal."""
+    m = BundleMatcher(_auth_bundle(tmp_path))
+    m.last_seq = 999  # timeline already ran past all auth entries (assets etc.)
+    m.match("POST", f"{API}/api/auth/sign-in/email", {}, b'{"email":"a@b.c","password":"x"}')
+    hit = m.match("GET", f"{API}/api/auth/get-session", {"cookie": "unrelated=1"}, b"")
+    assert hit["seq"] == 3
 
 
 def test_matcher_prefers_body_matching_candidate(tmp_path):
@@ -82,6 +94,39 @@ def test_matcher_document_request_prefers_real_html_over_rsc(tmp_path):
     status, headers, body = m.serve(hit)
     assert "html" in headers.get("Content-Type", "")
     assert body.startswith(b"<!DOCTYPE")
+
+
+def test_matcher_document_falls_back_to_app_html_when_path_has_only_rsc(tmp_path):
+    """Hard-navigating to a path recorded only as RSC (client-side nav in
+    the original session) must boot the app shell from another recorded
+    HTML document instead of serving raw flight text."""
+    w = BundleWriter(tmp_path / "doc.record", meta={})
+    def e(seq, url, ct):
+        return {"id": str(seq), "seq": seq, "startedDateTime": "t",
+                "request": {"method": "GET", "url": url, "headers": []},
+                "response": {"status": 200, "headers": [{"name": "Content-Type", "value": ct}],
+                             "content": {"mimeType": ct.split(";")[0]}},
+                "resourceType": "fetch"}
+    w.append_entry(e(1, "https://www.popmart.com/en-TH/user/authenticate", "text/html"),
+                   resp_body=b"<!DOCTYPE html><html><body>app shell</body></html>")
+    w.append_entry(e(2, "https://www.popmart.com/en-TH", "text/x-component"),
+                   resp_body=b'4:"$Sreact.fragment"\n5:"https://cdn/x.js"')
+    w.finalize()
+    from recordweb.bundle.reader import read_bundle
+    m = BundleMatcher(read_bundle(tmp_path / "doc.record"))
+    hit = m.match("GET", "https://www.popmart.com/en-TH", {}, b"", resource_type="document")
+    assert hit is not None and hit["seq"] == 1
+    _s, headers, body = m.serve(hit)
+    assert "html" in headers.get("Content-Type", "") and body.startswith(b"<!DOCTYPE")
+
+
+def test_serve_localhost_strips_recorded_cors_headers(tmp_path):
+    """Recorded ACAO (www origin) must not duplicate the localhost one the
+    handler adds — browsers reject responses with mismatched/duplicated CORS."""
+    m = BundleMatcher(_auth_bundle(tmp_path))
+    entry = m.match("GET", f"{API}/api/auth/get-session", {}, b"")
+    _s, headers, _b = m.serve(entry, rewrite_for_localhost=True)
+    assert not any(k.lower().startswith("access-control-") for k in headers)
 
 
 def test_default_start_url_picks_real_html_document(tmp_path):
@@ -128,6 +173,49 @@ def test_browser_replay_localhost_clickable_fixture_flow(base_url, tmp_path):
         page.click("#order"); page.wait_for_timeout(700)
         out = page.inner_text("#out")
     assert "ORD-918273" in out, out
+
+
+def test_cors_preflight_headers_echo_request():
+    from recordweb.replay.browser_replay import _cors_allow_headers
+    h = _cors_allow_headers({"origin": "http://127.0.0.1:8766",
+                             "access-control-request-method": "POST",
+                             "access-control-request-headers": "content-type,authorization"})
+    assert h["Access-Control-Allow-Origin"] == "http://127.0.0.1:8766"
+    assert h["Access-Control-Allow-Credentials"] == "true"
+    assert h["Access-Control-Allow-Methods"] == "POST"
+    assert h["Access-Control-Allow-Headers"] == "content-type,authorization"
+
+
+def test_recorded_account_email_extraction(tmp_path):
+    from recordweb.replay.browser_replay import _recorded_account_email
+    m_bundle = _auth_bundle(tmp_path)
+    assert _recorded_account_email(m_bundle) == "x@y.z"
+
+
+def test_set_cookie_helper_rewrites_domain_for_localhost():
+    from recordweb.replay.browser_replay import _set_cookie_to_add
+    c = _set_cookie_to_add("sess=abc123; Domain=popmart.com; Path=/; HttpOnly; Secure",
+                           "https://prod-apac-api.popmart.com/api/auth/sign-in/email",
+                           rewrite_domain=True)
+    assert c["name"] == "sess" and c["value"] == "abc123"
+    assert c["domain"] == "prod-apac-api.popmart.com"
+    assert c["httpOnly"] is True and c["secure"] is True
+    c2 = _set_cookie_to_add("sess=abc123; Domain=popmart.com; Path=/",
+                            "https://prod-apac-api.popmart.com/api/auth/sign-in/email",
+                            rewrite_domain=False)
+    assert c2["domain"] == "popmart.com"
+
+
+def test_session_primes_timeline_and_account_param_at_signin(tmp_path):
+    """Replay starting at the authenticate step must prime the matcher to
+    just-before the recorded sign-in and carry account=<email> in the URL,
+    mirroring the step1->step2 handoff of the original session."""
+    bundle = _auth_bundle(tmp_path)  # sign-in is seq 2, email x@y.z
+    s = BrowserReplaySession(bundle, start_url="https://www.popmart.com/en-TH/user/authenticate",
+                             headed=False)
+    assert s.matcher.last_seq == 1
+    assert "account=x%40y.z" in s.start_url
+    assert s.start_url.startswith("http://127.0.0.1:")
 
 
 def test_browser_replay_clickable_fixture_flow(base_url, tmp_path):
