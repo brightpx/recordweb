@@ -43,7 +43,10 @@ def build_chrome_command(exe, profile_dir, port=9222, url=None, proxy_server=Non
         str(exe),
         f"--remote-debugging-port={port}",
         "--remote-debugging-address=127.0.0.1",
-        f"--user-data-dir={Path(profile_dir)}",
+        # Absolute path required: with a relative one Chrome silently
+        # delegates to the already-running default-profile instance and
+        # ignores our flags (proxy / remote-debugging / profile).
+        f"--user-data-dir={Path(profile_dir).resolve()}",
         "--no-first-run",
         "--no-default-browser-check",
         "--window-size=1280,900",

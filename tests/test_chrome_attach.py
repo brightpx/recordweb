@@ -29,6 +29,13 @@ def test_build_chrome_command_with_proxy():
     assert "--proxy-server=127.0.0.1:18080" in cmd
 
 
+def test_build_chrome_command_resolves_profile_to_absolute():
+    from pathlib import Path
+    cmd = build_chrome_command(r"C:\Chrome\chrome.exe", "recordings/chrome-profile")
+    profile_args = [a for a in cmd if a.startswith("--user-data-dir=")]
+    assert profile_args and Path(profile_args[0].split("=", 1)[1]).is_absolute()
+
+
 def test_mitm_chrome_command_wires_proxy_and_stops(tmp_path, monkeypatch):
     import recordweb.recorder.chrome_launcher as launcher
     from recordweb import cli
