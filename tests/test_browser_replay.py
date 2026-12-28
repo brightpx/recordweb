@@ -218,6 +218,20 @@ def test_session_primes_timeline_and_account_param_at_signin(tmp_path):
     assert s.start_url.startswith("http://127.0.0.1:")
 
 
+def test_wait_until_closed_tolerates_browser_killed_externally(tmp_path):
+    """If the browser window is killed/closed externally while we're
+    pumping wait_for_timeout, that call raises TargetClosedError -
+    wait_until_closed must return cleanly instead of crashing."""
+    s = BrowserReplaySession(_auth_bundle(tmp_path), headed=False)
+
+    class FakePage:
+        def is_closed(self): return False
+        def wait_for_timeout(self, ms): raise RuntimeError("TargetClosedError: page closed")
+
+    s.page = FakePage()
+    s.wait_until_closed()  # must not raise
+
+
 def test_browser_replay_clickable_fixture_flow(base_url, tmp_path):
     """Record the fixture with the real recorder, then open the recorded
     page in a fresh browser and click through login/seats/order — all

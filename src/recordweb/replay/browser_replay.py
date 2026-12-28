@@ -413,7 +413,10 @@ class BrowserReplaySession:
 
     def wait_until_closed(self):
         while self.page is not None and not self.page.is_closed():
-            self.page.wait_for_timeout(500)
+            try:
+                self.page.wait_for_timeout(500)
+            except Exception:
+                break  # browser closed/killed externally (TargetClosedError)
 
     def stop(self):
         try:
