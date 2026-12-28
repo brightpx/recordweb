@@ -1,104 +1,345 @@
 const $ = (s) => document.querySelector(s);
-let current = null, allEntries = [];
+let current = null, allEntries = [], catalogData = null;
+let selectedSeq = null, templateSeqs = null, templateLabel = "";
+let replayInfo = null; // {bundle, url, port}
 
+const esc = (t) => { const d = document.createElement("div"); d.textContent = t ?? ""; return d.innerHTML; };
+const redacted = () => !$("#raw-toggle").checked;
+
+function toast(msg) {
+  const t = $("#toast");
+  t.textContent = msg; t.hidden = false;
+  clearTimeout(t._h); t._h = setTimeout(() => { t.hidden = true; }, 3200);
+}
+
+function classifyEntry(e) {
+  const rt = (e.resourceType || "").toLowerCase();
+  const mime = (((e.response || {}).content || {}).mimeType || "").toLowerCase();
+  if (["image", "script", "stylesheet", "font", "media"].includes(rt) || mime.startsWith("image/") || mime.startsWith("font")) return "asset";
+  if (rt === "document") return "document";
+  if (rt === "fetch" || rt === "xhr" || mime.includes("json")) return "api";
+  return "other";
+}
+function kindTag(e) {
+  const url = ((e.request || {}).url || "").toLowerCase();
+  if (["analytics", "collect", "track", "telemetry", "beacon", "pixel"].some(h => url.includes(h))) return "analytics";
+  return classifyEntry(e);
+}
+const methodClass = (m) => "method method-" + (["get", "post", "put", "patch", "delete"].includes((m || "").toLowerCase()) ? m.toLowerCase() : "other");
+function statusClass(s) {
+  if (!s) return "";
+  if (s >= 200 && s < 300) return "status status-ok";
+  if (s >= 300 && s < 400) return "status status-redirect";
+  if (s >= 400 && s < 500) return "status status-client";
+  return "status status-server";
+}
+const prettyBody = (text) => {
+  if (text == null) return null;
+  try { return JSON.stringify(JSON.parse(text), null, 2); } catch (_) { return text; }
+};
+
+// ── bundles ──────────────────────────────────────────────────────────
 async function loadBundles() {
-  const r = await fetch("/api/bundles"); const list = await r.json();
-  const ul = $("#bundles"); ul.innerHTML = "";
+  const list = await (await fetch("/api/bundles")).json();
+  const ul = $("#bundle-list"); ul.innerHTML = "";
+  if (!list.length) {
+    ul.innerHTML = '<li class="muted">ยังไม่มี recording — กด “เริ่มบันทึก” เพื่อสร้างอันแรก</li>';
+    return;
+  }
   for (const b of list) {
     const li = document.createElement("li");
-    const btn = document.createElement("button"); btn.textContent = b.id;
-    btn.onclick = () => openBundle(b.id);
-    li.append(btn, ` — ${b.stats.entries ?? "?"} entries — ${b.start_url || ""}`);
+    li.className = "bundle-item" + (b.id === current ? " active" : "");
+    const when = b.created_at ? new Date(b.created_at).toLocaleString("th-TH") : "";
+    li.innerHTML = `<div class="bid"></div><div class="bmeta"></div>`;
+    li.querySelector(".bid").textContent = b.id;
+    li.querySelector(".bmeta").textContent = `${when} · ${b.stats.entries ?? "?"} entries · ${b.start_url || ""}`;
+    li.onclick = () => openBundle(b.id);
     ul.append(li);
   }
-  if (!list.length) ul.innerHTML = "<li>ยังไม่มี bundle — กดเริ่มบันทึกเพื่อสร้างอันแรก</li>";
 }
 
 async function openBundle(id) {
-  current = id;
+  current = id; selectedSeq = null; templateSeqs = null;
+  $("#empty-state").hidden = true;
   $("#detail").hidden = false;
   $("#detail-title").textContent = id;
-  const cat = await (await fetch(`/api/bundles/${id}/catalog`)).json();
-  const vars = (cat.variables || []).map(v => v.name).join(", ");
-  $("#vars-hint").textContent = vars ? `variables ที่พบ: ${vars}` : "";
-  const dl = (fmt, label, seq) => {
-    const a = document.createElement("a");
-    a.href = `/api/bundles/${id}/export/${fmt}` + (seq ? `?seq=${seq}` : "");
-    a.textContent = label; a.download = ""; return a;
-  };
-  const act = $("#actions"); act.innerHTML = "";
-  for (const [fmt, label] of [["curl","curl สคริปต์ทั้งหมด (redacted)"],["openapi","OpenAPI"],
-    ["postman","Postman"],["wiremock","WireMock"],["har","HAR"],["zip","ดาวน์โหลด bundle (.zip)"],["catalog","Catalog JSON"]]) {
-    act.append(dl(fmt, label), " ");
-  }
-  const replayBtn = document.createElement("button"); replayBtn.textContent = "▶ เปิด mock replay offline";
-  replayBtn.onclick = async () => {
-    const r = await (await fetch(`/api/bundles/${id}/replay`, {method: "POST"})).json();
-    alert("mock เปิดที่ " + r.url);
-  };
-  act.append(replayBtn);
+  document.querySelectorAll(".bundle-item").forEach(el =>
+    el.classList.toggle("active", el.querySelector(".bid")?.textContent === id));
+  const detail = await (await fetch(`/api/bundles/${id}`)).json().catch(() => ({}));
+  const m = detail.manifest || {};
+  $("#detail-meta").textContent = [m.start_url, m.created_at && new Date(m.created_at).toLocaleString("th-TH")].filter(Boolean).join(" · ");
+  catalogData = await (await fetch(`/api/bundles/${id}/catalog`)).json();
   await loadEntries();
+  renderStats(); renderCatalog(); renderVariables(); renderExports(); renderReplay();
+  $("#inspector").innerHTML = '<p class="muted">คลิกแถวในตารางด้านล่างเพื่อดู request/response ของแต่ละรายการ</p>';
+  $("#copy-curl").disabled = true; $("#download-curl").hidden = true;
 }
 
 async function loadEntries() {
-  if (!current) return;
-  allEntries = await (await fetch(`/api/bundles/${current}/entries`)).json();
-  renderEntries($("#filter").value || "");
+  allEntries = await (await fetch(`/api/bundles/${current}/entries?redacted=${redacted()}`)).json();
+  renderEntries();
 }
 
-function renderEntries(qText) {
-  const tb = $("#entries"); tb.innerHTML = "";
-  for (const e of allEntries) {
-    const req = e.request || {}, resp = e.response || {};
-    if (qText && !(req.url || "").toLowerCase().includes(qText.toLowerCase())) continue;
-    const tr = document.createElement("tr"); tr.dataset.seq = e.seq;
-    tr.innerHTML = `<td>${e.seq}</td><td>${req.method || ""}</td><td></td><td>${resp.status || ""}</td><td>${e.resourceType || ""}</td>`;
-    tr.children[2].textContent = req.url || "";
-    tr.onclick = () => { $("#entry-view").textContent = JSON.stringify(e, null, 2); };
-    tb.append(tr);
+function renderStats() {
+  const api = allEntries.filter(e => classifyEntry(e) === "api").length;
+  const cards = [
+    [allEntries.length, "entries ทั้งหมด"],
+    [api, "API calls"],
+    [catalogData?.endpoints?.length ?? 0, "endpoints (catalog)"],
+    [catalogData?.variables?.length ?? 0, "ตัวแปรที่พบ"],
+  ];
+  $("#stats-cards").innerHTML = cards.map(([n, l]) =>
+    `<div class="stat"><div class="num">${n}</div><div class="lbl">${l}</div></div>`).join("");
+}
+
+function renderCatalog() {
+  const panel = $("#catalog-panel"); panel.innerHTML = "";
+  for (const g of (catalogData?.endpoints || [])) {
+    const b = document.createElement("button"); b.className = "chip";
+    b.innerHTML = `<span><span class="${methodClass(g.method)}">${esc(g.method)}</span> <span class="mono">${esc(g.template)}</span> <span class="tag tag-${g.kind}">${esc(g.kind)}</span></span><span class="count">${g.count}</span>`;
+    b.title = g.example_url || "";
+    b.onclick = () => {
+      templateSeqs = new Set(g.seqs); templateLabel = `${g.method} ${g.template}`;
+      const chip = $("#active-template-chip");
+      chip.hidden = false; chip.textContent = `${templateLabel} ✕`;
+      renderEntries();
+    };
+    panel.append(b);
+  }
+  if (!panel.children.length) panel.innerHTML = '<span class="muted">ไม่มี endpoint</span>';
+}
+
+function renderVariables() {
+  const panel = $("#variables-panel"); panel.innerHTML = "";
+  for (const v of (catalogData?.variables || [])) {
+    const b = document.createElement("button"); b.className = "chip";
+    b.innerHTML = `<span class="mono">${esc(v.name)}</span><span class="muted">${esc(v.value_hint)} → seq ${esc((v.used_in_seqs || []).join(", "))}</span>`;
+    b.onclick = () => { if (v.used_in_seqs?.length) openEntry(v.used_in_seqs[0]); };
+    panel.append(b);
+  }
+  if (!panel.children.length) panel.innerHTML = '<span class="muted">ไม่พบตัวแปรที่ไหลข้าม request</span>';
+}
+
+// ── exports & replay ─────────────────────────────────────────────────
+function exportHref(fmt, seq) {
+  const q = `?redacted=${redacted()}` + (seq ? `&seq=${seq}` : "");
+  return `/api/bundles/${current}/export/${fmt}${q}`;
+}
+function renderExports() {
+  const bar = $("#export-bar"); bar.innerHTML = "";
+  const formats = [["curl", "cURL (ทุกตัว)"], ["python", "Python"], ["js", "JavaScript"],
+    ["postman", "Postman"], ["openapi", "OpenAPI"], ["wiremock", "WireMock"],
+    ["har", "HAR"], ["zip", "Bundle .zip"], ["catalog", "Catalog JSON"]];
+  for (const [fmt, label] of formats) {
+    const a = document.createElement("a");
+    a.className = "btn ghost"; a.href = exportHref(fmt); a.textContent = label; a.download = "";
+    bar.append(a);
+  }
+  const note = document.createElement("span"); note.className = "note";
+  note.textContent = redacted()
+    ? "Export ทั้งหมดถูก mask secret ให้แล้ว — แชร์ไฟล์เหล่านี้ได้อย่างปลอดภัย"
+    : "กำลัง export แบบ raw (มี secret จริง) — ห้ามแชร์ไฟล์เหล่านี้";
+  bar.append(note);
+}
+
+function renderReplay() {
+  const area = $("#replay-area"); area.innerHTML = "";
+  const isThis = replayInfo && replayInfo.bundle === current;
+  const btn = document.createElement("button");
+  btn.className = "btn " + (isThis ? "danger" : "primary");
+  btn.textContent = isThis ? "■ หยุด mock replay" : "▶ เปิด mock replay (offline)";
+  btn.onclick = async () => {
+    if (isThis) {
+      await fetch(`/api/bundles/${current}/replay/stop`, { method: "POST" });
+      replayInfo = null; renderReplay(); toast("หยุด mock replay แล้ว");
+    } else {
+      const r = await (await fetch(`/api/bundles/${current}/replay`, { method: "POST" })).json();
+      if (!r.url) { toast("เปิด replay ไม่สำเร็จ: " + JSON.stringify(r)); return; }
+      replayInfo = { bundle: current, url: r.url, port: r.port };
+      renderReplay(); toast("mock replay เปิดที่ " + r.url);
+    }
+  };
+  area.append(btn);
+  if (isThis) {
+    const s = document.createElement("span"); s.className = "replay-url"; s.textContent = replayInfo.url;
+    const copy = document.createElement("button"); copy.className = "btn ghost"; copy.textContent = "คัดลอก URL";
+    copy.onclick = () => navigator.clipboard?.writeText(replayInfo.url).then(() => toast("คัดลอก URL แล้ว"));
+    area.append(s, copy);
+  } else {
+    const s = document.createElement("span"); s.className = "muted";
+    s.textContent = "ตอบ response ที่บันทึกไว้เท่านั้น ไม่ยิงเน็ตจริง"; area.append(s);
   }
 }
 
-$("#filter").addEventListener("input", (e) => renderEntries(e.target.value));
-$("#refresh").onclick = loadBundles;
-$("#start").onclick = async () => {
-  const url = $("#url").value.trim();
-  const cdp = $("#cdp").checked;
-  if (!url && !cdp) { alert("ใส่ URL ก่อน หรือติ๊กใช้ Chrome ปกติ (CDP)"); return; }
-  const r = await fetch("/api/record/start", {method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({url, cdp})});
-  const d = await r.json();
-  $("#rec-status").textContent = r.ok ? `กำลังบันทึก ${d.id} — ทำ flow ในหน้าต่างเบราว์เซอร์ที่เปิดขึ้น` : JSON.stringify(d);
-  $("#start").disabled = true; $("#stop").disabled = false;
-};
-$("#stop").onclick = async () => {
-  await fetch("/api/record/stop", {method: "POST"});
-  $("#rec-status").textContent = "หยุดแล้ว";
-  $("#start").disabled = false; $("#stop").disabled = true;
-  loadBundles();
-};
-$("#import-file").addEventListener("change", async (e) => {
-  const f = e.target.files[0]; if (!f) return;
-  const fd = new FormData(); fd.append("file", f);
-  const r = await fetch("/api/bundles/import", {method: "POST", body: fd});
-  alert(r.ok ? "นำเข้าสำเร็จ" : await r.text());
-  loadBundles();
-});
+// ── entries table + inspector ────────────────────────────────────────
+function renderEntries() {
+  const q = ($("#filter-input").value || "").toLowerCase();
+  const kind = $("#kind-filter").value;
+  const tb = $("#entries"); tb.innerHTML = "";
+  let shown = 0;
+  for (const e of allEntries) {
+    if (templateSeqs && !templateSeqs.has(e.seq)) continue;
+    if (kind && classifyEntry(e) !== kind) continue;
+    const req = e.request || {}, resp = e.response || {};
+    if (q && !(req.url || "").toLowerCase().includes(q)) continue;
+    shown++;
+    const tr = document.createElement("tr");
+    tr.dataset.seq = e.seq;
+    if (e.seq === selectedSeq) tr.className = "selected";
+    tr.innerHTML = `<td>${e.seq}</td><td><span class="${methodClass(req.method)}">${esc(req.method || "")}</span></td><td class="url-cell"></td><td class="${statusClass(resp.status)}">${esc(resp.status ?? "")}</td><td><span class="tag tag-${kindTag(e)}">${kindTag(e)}</span></td>`;
+    tr.querySelector(".url-cell").textContent = req.url || "";
+    tr.title = req.url || "";
+    tr.onclick = () => openEntry(e.seq);
+    tb.append(tr);
+  }
+  if (!shown) tb.innerHTML = '<tr><td colspan="5" class="muted">ไม่มีรายการตรงเงื่อนไข</td></tr>';
+}
 
+function headersTable(headers) {
+  const wrap = document.createElement("div"); wrap.className = "table-wrap";
+  const t = document.createElement("table"); t.className = "headers-table";
+  t.innerHTML = "<thead><tr><th>Header</th><th>Value</th></tr></thead>";
+  const body = document.createElement("tbody");
+  for (const h of (headers || [])) {
+    const tr = document.createElement("tr");
+    const td1 = document.createElement("td"); td1.textContent = h.name;
+    const td2 = document.createElement("td"); td2.className = "mono"; td2.textContent = h.value;
+    tr.append(td1, td2); body.append(tr);
+  }
+  t.append(body); wrap.append(t);
+  return wrap;
+}
+
+function bodyBlock(text, exists) {
+  const pre = document.createElement("pre");
+  const pretty = prettyBody(text);
+  if (pretty != null) pre.textContent = pretty;
+  else pre.textContent = exists ? "(binary หรือไม่มี body ให้แสดง — ดู blob ในตัว bundle)" : "(ไม่มี body)";
+  return pre;
+}
+
+async function openEntry(seq) {
+  selectedSeq = seq;
+  document.querySelectorAll("#entries tr[data-seq]").forEach(tr =>
+    tr.classList.toggle("selected", Number(tr.dataset.seq) === seq));
+  const e = await (await fetch(`/api/bundles/${current}/entries/${seq}?redacted=${redacted()}`)).json();
+  renderInspector(e);
+  const dl = $("#download-curl");
+  dl.href = exportHref("curl", seq); dl.hidden = false;
+  $("#copy-curl").disabled = false;
+}
+
+function renderInspector(e) {
+  const box = $("#inspector"); box.innerHTML = "";
+  const req = e.request || {}, resp = e.response || {}, content = resp.content || {};
+  const pd = req.postData || {};
+  const head = document.createElement("div");
+  head.innerHTML = `<span class="${methodClass(req.method)}">${esc(req.method || "")}</span> <span class="mono">${esc(req.url || "")}</span>`;
+  box.append(head);
+  const tabs = document.createElement("div"); tabs.className = "tabs";
+  const pane = document.createElement("div");
+  const render = (which) => {
+    pane.innerHTML = "";
+    if (which === "request") {
+      const qs = req.queryString || [];
+      if (qs.length) {
+        const p = document.createElement("p"); p.className = "kv";
+        p.innerHTML = `<b>query:</b> ` + qs.map(q => `<span class="mono">${esc(q.name)}=${esc(q.value)}</span>`).join(" · ");
+        pane.append(p);
+      }
+      pane.append(headersTable(req.headers));
+      const h = document.createElement("div"); h.className = "kv"; h.innerHTML = `<b>body</b> <span class="muted">${esc(pd.mimeType || "")}</span>`;
+      pane.append(h, bodyBlock(e.request_body, !!(pd.mimeType || pd.text)));
+    } else if (which === "response") {
+      const p = document.createElement("p"); p.className = "kv";
+      p.innerHTML = `<b>status:</b> <span class="${statusClass(resp.status)}">${esc(resp.status ?? "")}</span> <b>type:</b> ${esc(content.mimeType || "")} <b>size:</b> ${esc(content.size ?? "")}${e.truncated ? ' <b style="color:var(--warn)">(truncated)</b>' : ""}`;
+      pane.append(p, headersTable(resp.headers));
+      pane.append(bodyBlock(e.response_body, !!(content.mimeType || content.size)));
+    } else {
+      const pre = document.createElement("pre");
+      pre.textContent = JSON.stringify(e, null, 2);
+      pane.append(pre);
+    }
+  };
+  for (const label of ["request", "response", "raw"]) {
+    const b = document.createElement("button");
+    b.className = "tab" + (label === "request" ? " active" : ""); b.textContent = label;
+    b.onclick = () => {
+      tabs.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
+      b.classList.add("active"); render(label);
+    };
+    tabs.append(b);
+  }
+  box.append(tabs, pane);
+  render("request");
+}
+
+// ── record panel ─────────────────────────────────────────────────────
 async function pollStatus() {
   try {
     const s = await (await fetch("/api/record/status")).json();
+    const pill = $("#status-pill"), txt = $("#status-text");
     if (s.running) {
-      $("#rec-status").textContent = `กำลังบันทึก ${s.id} (pid ${s.pid})`;
+      pill.classList.add("running"); pill.classList.remove("idle");
+      txt.textContent = `กำลังบันทึก ${s.id || ""}`;
       $("#start").disabled = true; $("#stop").disabled = false;
-    } else if ($("#start").disabled) {
+    } else {
+      const was = pill.classList.contains("running");
+      pill.classList.remove("running"); pill.classList.add("idle");
+      txt.textContent = "พร้อมบันทึก";
       $("#start").disabled = false; $("#stop").disabled = true;
-      if ($("#rec-status").textContent.startsWith("กำลังบันทึก")) {
-        $("#rec-status").textContent = "โปรเซสบันทึกหยุดทำงานแล้ว";
-        loadBundles();
-      }
+      if (was) { toast("โปรเซสบันทึกหยุดแล้ว — โหลดรายการใหม่"); loadBundles(); }
     }
-  } catch (e) { /* server down: keep UI as-is */ }
+  } catch (_) { /* server down: keep UI as-is */ }
 }
+
+$("#cdp").addEventListener("change", (e) => { $("#cdp-hint").hidden = !e.target.checked; });
+$("#start").onclick = async () => {
+  const url = $("#url").value.trim();
+  const cdp = $("#cdp").checked;
+  if (!url && !cdp) { toast("ใส่ URL ก่อน หรือติ๊กใช้ Chrome ปกติ (CDP)"); return; }
+  const r = await fetch("/api/record/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url, cdp }) });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) { toast("เริ่มบันทึกไม่สำเร็จ: " + JSON.stringify(d)); return; }
+  toast(`กำลังบันทึก ${d.id} — ทำ flow ในหน้าต่างเบราว์เซอร์`);
+  pollStatus();
+};
+$("#stop").onclick = async () => {
+  await fetch("/api/record/stop", { method: "POST" });
+  toast("หยุดบันทึกแล้ว");
+  pollStatus(); loadBundles();
+};
+$("#refresh").onclick = loadBundles;
+$("#import-file").addEventListener("change", async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  const fd = new FormData(); fd.append("file", f);
+  const r = await fetch("/api/bundles/import", { method: "POST", body: fd });
+  toast(r.ok ? "นำเข้า bundle สำเร็จ" : "นำเข้าไม่สำเร็จ: " + (await r.text()));
+  loadBundles();
+});
+
+// ── detail wiring ────────────────────────────────────────────────────
+$("#filter-input").addEventListener("input", renderEntries);
+$("#kind-filter").addEventListener("change", renderEntries);
+$("#active-template-chip").addEventListener("click", () => {
+  templateSeqs = null; $("#active-template-chip").hidden = true; renderEntries();
+});
+$("#raw-toggle").addEventListener("change", async (e) => {
+  $("#raw-warning").hidden = !e.target.checked;
+  if (current) { await loadEntries(); renderExports(); if (selectedSeq) openEntry(selectedSeq); }
+});
+$("#copy-curl").onclick = async () => {
+  if (!selectedSeq) return;
+  const text = await (await fetch(exportHref("curl", selectedSeq))).text();
+  if (navigator.clipboard) { await navigator.clipboard.writeText(text); toast("คัดลอก cURL แล้ว"); }
+  else toast("เบราว์เซอร์นี้ไม่รองรับ clipboard — ใช้ปุ่มดาวน์โหลด .sh แทน");
+};
+document.addEventListener("keydown", (e) => {
+  if (e.key === "/" && !["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) {
+    e.preventDefault(); $("#filter-input").focus();
+  }
+});
+
 setInterval(pollStatus, 3000);
+pollStatus();
 loadBundles();

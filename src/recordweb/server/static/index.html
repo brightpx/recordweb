@@ -1,30 +1,122 @@
 <!doctype html>
-<html lang="th"><head><meta charset="utf-8">
-<title>RecordWeb</title><link rel="stylesheet" href="/static/style.css"></head>
+<html lang="th" data-theme="midnight">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RecordWeb — Midnight</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
 <body>
-<header><h1>RecordWeb</h1>
-  <span>บันทึกเว็บแบบครั้งเดียวจบ · เปิด offline ได้ · อยู่เฉพาะในเครื่องนี้ (127.0.0.1)</span>
+<header class="topbar">
+  <div class="brand"><span class="logo">◉</span> RecordWeb
+    <small>บันทึกเว็บครั้งเดียวจบ · แกะ API · replay offline</small>
+  </div>
+  <div id="status-pill" class="status-pill idle"><span class="dot"></span><span id="status-text">พร้อมบันทึก</span></div>
 </header>
-<section id="record-box">
-  <input id="url" placeholder="https://เว็บจองบัตร... ที่จะให้บันทึก" size="55">
-  <label title="ใช้ Chrome ปกติที่เปิดด้วย recordweb chrome แทนเบราว์เซอร์อัตโนมัติ (เว็บที่บล็อก automation)"><input type="checkbox" id="cdp"> ใช้ Chrome ปกติของผม (CDP)</label>
-  <button id="start">● เริ่มบันทึก</button>
-  <button id="stop" disabled>■ หยุดบันทึก</button>
-  <span id="rec-status"></span>
-</section>
-<section>
-  <h2>Bundles <button id="refresh">⟳</button>
-    <label class="import">นำเข้า .zip <input type="file" id="import-file" accept=".zip" hidden></label>
-  </h2>
-  <ul id="bundles"></ul>
-</section>
-<section id="detail" hidden>
-  <h2 id="detail-title"></h2>
-  <div id="actions"></div>
-  <p><input id="filter" placeholder="กรอง URL..."> <span id="vars-hint"></span></p>
-  <table><thead><tr><th>#</th><th>Method</th><th>URL</th><th>Status</th><th>Type</th></tr></thead>
-  <tbody id="entries"></tbody></table>
-  <pre id="entry-view"></pre>
-</section>
+
+<main class="layout">
+  <!-- ── Sidebar ─────────────────────────────── -->
+  <aside class="sidebar">
+    <section id="record-panel" class="panel">
+      <h2>บันทึก session ใหม่</h2>
+      <label class="field-label" for="url">URL เริ่มต้น</label>
+      <input id="url" class="input" placeholder="https://เว็บจองบัตร…">
+      <label class="check" title="ใช้ Chrome ปกติที่เปิดด้วย recordweb chrome แทนเบราว์เซอร์อัตโนมัติ">
+        <input type="checkbox" id="cdp"> ใช้ Chrome ปกติของผม (CDP)
+      </label>
+      <p class="hint" id="cdp-hint" hidden>เปิด Chrome ก่อนด้วย <code>recordweb chrome</code> แล้วกลับมากดบันทึก — หน้าต่างนั้นจะไม่ถูกปิด</p>
+      <div class="row">
+        <button id="start" class="btn primary">● เริ่มบันทึก</button>
+        <button id="stop" class="btn danger" disabled>■ หยุด</button>
+      </div>
+      <p class="hint">โหมดอัตโนมัติบางเว็บจะบล็อก — ถ้าเจอให้ใช้โหมด CDP หรือ MITM (<code>recordweb mitm</code>)</p>
+    </section>
+
+    <section class="panel grow">
+      <div class="panel-head">
+        <h2>Recordings</h2>
+        <div class="row small">
+          <button id="refresh" class="btn ghost" title="โหลดรายรายการใหม่">⟳</button>
+          <label class="btn ghost import-btn" for="import-file">นำเข้า .zip</label>
+          <input type="file" id="import-file" accept=".zip" hidden>
+        </div>
+      </div>
+      <ul id="bundle-list" class="bundle-list"></ul>
+    </section>
+  </aside>
+
+  <!-- ── Main ────────────────────────────────── -->
+  <section class="main">
+    <div id="empty-state" class="empty panel">
+      <div class="empty-icon">◉</div>
+      <h2>ยังไม่มี session ที่เลือก</h2>
+      <p>บันทึก session ใหม่จากแถบซ้าย หรือเลือก recording จากรายการเพื่อแกะ API และเล่นซ้ำแบบ offline</p>
+    </div>
+
+    <div id="detail" hidden>
+      <div class="detail-head">
+        <div>
+          <h2 id="detail-title">—</h2>
+          <p id="detail-meta" class="muted"></p>
+        </div>
+        <label class="check" title="ปิดการ mask ค่า secret ในทุก export และตัว inspector">
+          <input type="checkbox" id="raw-toggle"> รวม secret จริง (raw)
+        </label>
+      </div>
+      <div id="raw-warning" class="warning" hidden>
+        ⚠️ โหมด raw: export และหน้าที่เห็นจะมี token/password จริง — ใช้เฉพาะเครื่องนี้ ห้ามแชร์ไฟล์เหล่านี้
+      </div>
+
+      <div id="stats-cards" class="stats-cards"></div>
+
+      <div id="export-bar" class="panel export-bar"></div>
+      <div id="replay-area" class="panel replay-area"></div>
+
+      <div class="two-col">
+        <section class="panel">
+          <h3>Endpoints <span class="muted">(catalog)</span></h3>
+          <div id="catalog-panel" class="chip-list"></div>
+          <h3 style="margin-top:1rem">Variables ที่ไหลข้าม request</h3>
+          <div id="variables-panel" class="chip-list"></div>
+        </section>
+        <section class="panel inspector-panel">
+          <div class="panel-head"><h3>Inspector</h3>
+            <div class="row small">
+              <button id="copy-curl" class="btn ghost" disabled>คัดลอก cURL</button>
+              <a id="download-curl" class="btn ghost" hidden>ดาวน์โหลด .sh</a>
+            </div>
+          </div>
+          <div id="inspector" class="inspector"><p class="muted">คลิกแถวในตารางด้านล่างเพื่อดู request/response ของแต่ละรายการ</p></div>
+        </section>
+      </div>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h3>Network entries</h3>
+          <div class="row small">
+            <span id="active-template-chip" class="chip active-template" hidden></span>
+            <select id="kind-filter" class="input select">
+              <option value="">ทุกชนิด</option>
+              <option value="api">API เท่านั้น</option>
+              <option value="asset">Asset (รูป/ไฟล์)</option>
+              <option value="document">เอกสาร/หน้าเว็บ</option>
+              <option value="other">อื่น ๆ</option>
+            </select>
+            <input id="filter-input" class="input search" placeholder="กรอง URL…  ( / )">
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table id="entries-table">
+            <thead><tr><th>#</th><th>Method</th><th>URL</th><th>Status</th><th>ชนิด</th></tr></thead>
+            <tbody id="entries"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </section>
+</main>
+
+<div id="toast" class="toast" hidden></div>
 <script src="/static/app.js"></script>
-</body></html>
+</body>
+</html>
