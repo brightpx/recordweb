@@ -1,0 +1,85 @@
+# RecordWeb
+
+แอพ local สำหรับ **บันทึกเว็บแบบครั้งเดียวจบ** — เช่นหน้าเว็บจองบัตรคอนเสิร์ตที่ขายแป๊บเดียว
+แล้ว flow/token หมดอายุย้อนกลับไปเก็บไม่ได้ ระบบบันทึกทุกอย่างระหว่างทำ flow จริง
+ลงเป็น **Recording Bundle เดียว** แล้วแกะเป็น API, export เป็น curl/Python/JS/Postman/OpenAPI,
+และเล่นซ้ำแบบ offline เป็น mock server ได้ โดยไม่ต้องยิงเว็บจริงซ้ำ
+
+สเปกและแผน: [`docs/superpowers/specs/2026-12-28-recordweb-design.md`](docs/superpowers/specs/2026-12-28-recordweb-design.md)
+· [`docs/superpowers/plans/2026-12-28-recordweb.md`](docs/superpowers/plans/2026-12-28-recordweb.md)
+
+## เริ่มต้นใช้งาน (Windows)
+
+```powershell
+py -3.11 -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -e .
+python -m playwright install chromium
+python -m recordweb serve          # เปิด http://127.0.0.1:8765
+```
+
+หรือดับเบิลคลิก `run.bat` (เปิดเบราว์เซอร์ให้เองที่พอร์ต 8765)
+
+## วิธีใช้หลัก
+
+1. **เริ่มบันทึก** — ใส่ URL แล้วกด *เริ่มบันทึก* แอพเปิดหน้าต่าง Chromium ให้
+   login และทำ flow ด้วยมือเหมือนเบราว์เซอร์ปกติ (profile ถูกจำไว้ ไม่ต้อง login ซ้ำ)
+2. กด *หยุดบันทึก* — ทุก request/response/header/body (รวมรูปและไฟล์ binary ในรูป blob),
+   cookies/storage, websocket frames, console, คลิก/พิมพ์ของผู้ใช้, screenshot,
+   DOM แต่ละหน้า, Playwright trace และวิดีโอ ถูกเก็บลง `recordings/<session>.record/`
+   แบบเขียนทันทีทีละ entry (โปรเซสตายกลางทาง bundle ยังกู้ใช้ได้)
+3. **แกะ API** — เปิด bundle ในเว็บ: catalog จัดกลุ่ม endpoint ให้อัตโนมัติ
+   (วุ่นวายอย่างรูป/analytics ถูกแยกออก) พร้อมชี้ตัวแปรที่ไหลข้าม request
+   เช่น `token` จาก login ไปโผล่ใน header ของ request ถัดไป
+4. **Export** — curl / Python (httpx) / JavaScript (fetch) / Postman / OpenAPI /
+   WireMock / HAR / zip ทั้ง bundle ค่า secret ถูก mask เป็นค่าเริ่มต้น
+   (กดแบบ raw จะเห็นของจริง — ใช้เฉพาะเครื่องตัวเอง)
+5. **เล่นซ้ำ offline** — ปุ่ม *เปิด mock replay* (หรือ CLI ด้านล่าง) เปิดเซิร์ฟเวอร์
+   ที่ตอบ response ที่บันทึกไว้เท่านั้น ไม่ยิงออกเน็ต
+
+## CLI
+
+```powershell
+python -m recordweb record --url https://example.com --bundle recordings/my.record
+python -m recordweb list
+python -m recordweb export recordings/my.record --format curl --seq 12 --out get-order.sh
+python -m recordweb export recordings/my.record --format openapi --out api.json
+python -m recordweb replay recordings/my.record --port 8766            # mock offline
+python -m recordweb replay recordings/my.record --port 8766 --strict-sequence
+```
+
+## รูปแบบ Bundle (`.record/`)
+
+```
+manifest.json       schema + ข้อมูล session     index.sqlite  ดัชนีค้นหา
+entries.jsonl       entry ทุกตัว (เขียนทันที)   blobs/<sha256>  body ทุกก้อน binary-safe
+har.json            HAR ดิบจาก Playwright       trace.zip / video.webm
+screenshots/ dom/   ภาพและ HTML ต่อ navigation  ws.jsonl / console.jsonl / events.jsonl
+storage-state.json  cookies + storage ของเบราว์เซอร์
+```
+
+เปิด bundle เดียวนี้ได้ทุกอย่าง ไม่ต้องพึ่งไฟล์นอก และนำเข้า HAR จากที่อื่นได้
+(web UI ปุ่ม *นำเข้า .zip* หรือ import ผ่านโค้ด `Exporter`/bundle importer)
+
+## เตือนเรื่องความปลอดภัยและข้อกำหนด
+
+- **Bundle มี token/password จริงอยู่ในนั้น** เพราะต้องเก็บให้ครบพอใช้ซ้ำ —
+  อย่าแชร์ไฟล์ raw, ส่งต่อเฉพาะ export แบบ redacted, และลบทิ้งเมื่อหมดงาน
+- แอพฟังแค่ `127.0.0.1` และไม่ส่งข้อมูลออกนอกเครื่อง
+- ใช้บันทึกเฉพาะ session ของตัวเองเท่านั้น และเคารพข้อกำหนดการใช้งาน (ToS)
+  ของเว็บไซต์ต้นทาง — โปรแกรมนี้ไม่ bypass captcha/bot-detection/คิวใด ๆ ทั้งสิ้น
+
+## ข้อจำกัดปัจจุบัน (Phase 2 ที่ยังไม่ทำ)
+
+- บันทึกผ่านหน้าต่าง Chromium ที่แอพเปิดให้เท่านั้น (ยังไม่ใช่ Chrome ทุกตัวผ่าน MITM proxy)
+- ไม่มี session-replay แบบ rrweb (ใช้ trace + วิดีโอ + screenshot แทน)
+- Bundle ยังไม่มีการเข้ารหัสด้วย passphrase — เก็บไว้เฉพาะในเครื่อง
+- OpenAPI ที่สร้างเป็น *ร่างจากการอนุมานตัวอย่างจริง* ต้องตรวจทานก่อนใช้จริง
+
+## พัฒนา / ทดสอบ
+
+```powershell
+.venv\Scripts\python -m pytest -q
+```
+
+เทสต์ทั้งหมดใช้เว็บจำลองในเครื่อง (`tests/fixtures/target_app.py`) ไม่ยิงเว็บจริง
