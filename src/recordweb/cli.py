@@ -143,6 +143,19 @@ def main(argv=None) -> int:
             mitm_cmd += ["--ignore-hosts", args.ignore_hosts]
         env = {**os.environ, "RW_BUNDLE": str(bundle)}
         mitm_proc = subprocess.Popen(mitm_cmd, env=env)
+        # Wait until mitmdump is actually listening before opening Chrome,
+        # otherwise the first page load races the proxy and fails.
+        import socket
+        for _ in range(50):
+            if mitm_proc.poll() is not None:
+                break
+            probe = socket.socket()
+            try:
+                if probe.connect_ex(("127.0.0.1", args.listen_port)) == 0:
+                    break
+            finally:
+                probe.close()
+            time.sleep(0.1)
         print(f"mitmproxy เริ่มแล้วที่ {proxy} -> บันทึกลง {bundle}")
         print("ครั้งแรกเท่านั้น: ติดตั้ง CA ของ mitmproxy (ดู README หัวข้อ MITM) ไม่งั้นเว็บ HTTPS จะขึ้นไม่ปลอดภัย")
         try:
