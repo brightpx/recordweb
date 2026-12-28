@@ -134,14 +134,20 @@ class BundleMatcher:
         self.served += 1
         return chosen.entry
 
-    def serve(self, entry: dict):
+    def serve(self, entry: dict, rewrite_for_localhost: bool = False):
         resp = entry.get("response") or {}
         headers = {}
         for h in (resp.get("headers") or []):
             name = str(h.get("name", ""))
             if name.lower() in DROP_HEADERS:
                 continue
-            headers[name] = str(h.get("value", ""))
+            value = str(h.get("value", ""))
+            if rewrite_for_localhost and name.lower() == "set-cookie":
+                # A Domain=popmart.com cookie is rejected on a localhost
+                # origin; keep the cookie, drop only its Domain attribute.
+                value = "; ".join(p.strip() for p in value.split(";")
+                                  if not p.strip().lower().startswith("domain="))
+            headers[name] = value
         body = self.bundle.blob_for(entry, "response")
         if body is None:
             body = (((resp.get("content") or {}).get("text")) or "").encode()
@@ -181,11 +187,21 @@ class BrowserReplaySession:
     bundle via route interception. The user sees and clicks the real
     recorded page; nothing reaches the network."""
 
-    def __init__(self, bundle_root, start_url: str | None = None, headed: bool = True):
+    def __init__(self, bundle_root, start_url: str | None = None, headed: bool = True,
+                 localhost_port: int | None = 8766):
         self.bundle = bundle_root if isinstance(bundle_root, Bundle) else read_bundle(bundle_root)
         self.matcher = BundleMatcher(self.bundle)
         self.start_url = start_url or default_start_url(self.bundle)
         self.headed = headed
+        self.localhost_port = localhost_port
+        if localhost_port:
+            # Serve under a localhost origin (address bar shows 127.0.0.1);
+            # route interception still fulfills every recorded host.
+            parsed = urlsplit(self.start_url)
+            if parsed.scheme in ("http", "https"):
+                path = parsed.path or "/"
+                query = f"?{parsed.query}" if parsed.query else ""
+                self.start_url = f"http://127.0.0.1:{localhost_port}{path}{query}"
         self._pw = None
         self.browser = None
         self.page = None
@@ -217,7 +233,16 @@ class BrowserReplaySession:
         if entry is None:
             route.abort()
             return
-        status, headers, body = self.matcher.serve(entry)
+        status, headers, body = self.matcher.serve(
+            entry, rewrite_for_localhost=self.localhost_port is not None)
+        if self.localhost_port is not None:
+            # Cross-origin (absolute recorded URLs) calls from the localhost
+            # page need CORS permission the recorded response never granted.
+            origin = _lower_headers(req.headers).get("origin")
+            if origin:
+                headers["Access-Control-Allow-Origin"] = origin
+                headers["Access-Control-Allow-Credentials"] = "true"
+                headers["Vary"] = "Origin"
         try:
             route.fulfill(status=status, headers=headers, body=body)
         except Exception:

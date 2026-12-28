@@ -103,6 +103,33 @@ def test_default_start_url_picks_real_html_document(tmp_path):
         "https://www.popmart.com/en-TH/user/authenticate"
 
 
+def test_serve_localhost_strips_cookie_domain(tmp_path):
+    m = BundleMatcher(_auth_bundle(tmp_path))
+    entry = m.match("POST", f"{API}/api/auth/sign-in/email", {}, b'{"email":"a@b.c","password":"x"}')
+    _status, headers, _body = m.serve(entry, rewrite_for_localhost=True)
+    set_cookie = headers.get("Set-Cookie", "")
+    assert "sess=abc123" in set_cookie
+    assert "Domain=" not in set_cookie
+
+
+def test_browser_replay_localhost_clickable_fixture_flow(base_url, tmp_path):
+    pytest.importorskip("playwright")
+    from recordweb.recorder.playwright_recorder import RecorderSession
+    root = tmp_path / "sess.record"
+    with RecorderSession(root, base_url, headed=False, profile_dir=tmp_path / "prof") as rec:
+        rec.page.click("#login"); rec.page.wait_for_timeout(400)
+        rec.page.click("#order"); rec.page.wait_for_timeout(600)
+
+    with BrowserReplaySession(root, headed=False, localhost_port=18766) as replay:
+        page = replay.page
+        assert page.url.startswith("http://127.0.0.1:18766"), page.url
+        page.wait_for_function("document.getElementById('login') !== null")
+        page.click("#login"); page.wait_for_timeout(600)
+        page.click("#order"); page.wait_for_timeout(700)
+        out = page.inner_text("#out")
+    assert "ORD-918273" in out, out
+
+
 def test_browser_replay_clickable_fixture_flow(base_url, tmp_path):
     """Record the fixture with the real recorder, then open the recorded
     page in a fresh browser and click through login/seats/order — all

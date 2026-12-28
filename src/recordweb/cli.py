@@ -40,6 +40,9 @@ def main(argv=None) -> int:
     p.add_argument("--bundle", required=True)
     p.add_argument("--url", default="")
     p.add_argument("--headless", action="store_true")
+    p.add_argument("--port", type=int, default=8766, help="localhost replay port (default)")
+    p.add_argument("--origin", action="store_true",
+                   help="use the recorded origin URL instead of localhost")
 
     p = sub.add_parser("list", help="list recorded bundles")
     p.add_argument("--recordings", default="recordings")
@@ -107,7 +110,8 @@ def main(argv=None) -> int:
     elif args.cmd == "replay-browser":
         from recordweb.replay.browser_replay import BrowserReplaySession
         with BrowserReplaySession(args.bundle, start_url=args.url or None,
-                                  headed=not args.headless) as session:
+                                  headed=not args.headless,
+                                  localhost_port=None if args.origin else args.port) as session:
             print(f"Browser replay เปิดที่ {session.start_url}")
             print("คลิกหน้าเว็บได้ตามปกติ ทุก request ถูกตอบจาก bundle ในเครื่อง (offline)")
             print("ปิดหน้าต่างเบราว์เซอร์หรือกด Ctrl+C เพื่อจบ")
