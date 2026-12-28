@@ -21,6 +21,31 @@ from recordweb.bundle.writer import BundleWriter
 from .cdp_capture import CdpCapture
 
 _COLLECTOR = Path(__file__).with_name("collector.js").read_text(encoding="utf-8")
+_RRW_PTR = Path(__file__).parent / "vendor" / "rrweb.min.js"
+RRWEB_VENDOR = Path(__file__).parent / "vendor"
+_RRWEB_START = """
+// Start rrweb only after load: starting record() at document-start makes
+// its snapshot/mutation observer fight the HTML parser and can spin the
+// main thread (observed: page.evaluate never returns).
+window.__rw_rrweb_start = function () {
+  try {
+    if (window.rrweb && window.rrweb.record && !window.__rw_rrweb_started) {
+      window.__rw_rrweb_started = true;
+      // Capture the pristine console.log BEFORE record(): rrweb's console
+      // plugin monkey-patches console.log, so emitting through the patched
+      // one re-enters rrweb forever and spins the main thread. The captured
+      // original bypasses the plugin.
+      const origLog = console.log.bind(console);
+      window.__rw_rrweb_stop = window.rrweb.record({
+        emit: (e) => { try { origLog('__RRW__' + JSON.stringify(e)); } catch (_) {} },
+        checkoutEveryNms: 5000,
+      });
+    }
+  } catch (_) {}
+};
+if (document.readyState === 'complete') { window.__rw_rrweb_start(); }
+else { window.addEventListener('load', window.__rw_rrweb_start); }
+"""
 
 
 def _cookies_from_header(headers: dict) -> list[dict]:
@@ -35,10 +60,11 @@ def _cookies_from_header(headers: dict) -> list[dict]:
 
 class RecorderSession:
     def __init__(self, bundle_dir, start_url: str, headed: bool = True,
-                 profile_dir=None, viewport=(1280, 800)):
+                 profile_dir=None, viewport=(1280, 800), rrweb: bool = False):
         self.root = Path(bundle_dir)
         self.start_url = start_url
         self.headed = headed
+        self.rrweb = rrweb
         self.profile_dir = Path(profile_dir) if profile_dir else self.root.parent / "profile"
         self.viewport = {"width": viewport[0], "height": viewport[1]}
         self.writer = BundleWriter(self.root, meta={
@@ -75,6 +101,16 @@ class RecorderSession:
         )
         self.context.tracing.start(screenshots=True, snapshots=True)
         self.context.add_init_script(_COLLECTOR)
+        if self.rrweb:
+            if not _RRW_PTR.exists():
+                raise FileNotFoundError(f"rrweb vendor bundle missing: {_RRW_PTR}")
+            # rrweb v1 UMD declares `var rrweb` scoped to the init-script
+            # evaluation; assign to window in the same script (v2's record()
+            # hangs on load in headless Chromium, hence the v1 pin).
+            vendor = _RRW_PTR.read_text(encoding="utf-8") + \
+                "\n;window.rrweb = window.rrweb || (typeof rrweb !== 'undefined' ? rrweb : undefined);"
+            self.context.add_init_script(vendor)
+            self.context.add_init_script(_RRWEB_START)
         self.context.on("page", self._bind_page)
         self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
         self._bind_page(self.page)  # guarded against double-binding inside
@@ -228,6 +264,12 @@ class RecorderSession:
 
     def _on_console(self, msg):
         text = msg.text
+        if text.startswith("__RRW__"):
+            try:
+                self.writer.append_jsonl("rrweb.jsonl", json.loads(text[len("__RRW__"):]))
+                return
+            except Exception:
+                pass
         if text.startswith("__RW__"):
             try:
                 self.writer.append_jsonl("events.jsonl", json.loads(text[len("__RW__"):]))

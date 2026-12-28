@@ -82,4 +82,21 @@ $("#import-file").addEventListener("change", async (e) => {
   alert(r.ok ? "นำเข้าสำเร็จ" : await r.text());
   loadBundles();
 });
+
+async function pollStatus() {
+  try {
+    const s = await (await fetch("/api/record/status")).json();
+    if (s.running) {
+      $("#rec-status").textContent = `กำลังบันทึก ${s.id} (pid ${s.pid})`;
+      $("#start").disabled = true; $("#stop").disabled = false;
+    } else if ($("#start").disabled) {
+      $("#start").disabled = false; $("#stop").disabled = true;
+      if ($("#rec-status").textContent.startsWith("กำลังบันทึก")) {
+        $("#rec-status").textContent = "โปรเซสบันทึกหยุดทำงานแล้ว";
+        loadBundles();
+      }
+    }
+  } catch (e) { /* server down: keep UI as-is */ }
+}
+setInterval(pollStatus, 3000);
 loadBundles();

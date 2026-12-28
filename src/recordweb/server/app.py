@@ -1,9 +1,10 @@
 """FastAPI app: bundle browser, recorder control, export, replay, import."""
 import copy
 import json
-import socket
 import subprocess
 import sys
+import threading
+import time
 import uuid
 import zipfile
 from datetime import datetime
@@ -35,16 +36,25 @@ def _spawn_recorder(recordings_dir: Path, bundle_id: str, url: str):
     return subprocess.Popen(cmd)
 
 
-def _spawn_replay(recordings_dir: Path, bundle_id: str, port: int, strict_sequence: bool):
-    cmd = [sys.executable, "-m", "recordweb", "replay", str(recordings_dir / bundle_id),
-           "--host", "127.0.0.1", "--port", str(port)]
-    if strict_sequence:
-        cmd.append("--strict-sequence")
-    return subprocess.Popen(cmd)
+def _start_replay_inprocess(bundle_root: Path, strict_sequence: bool):
+    """Run the mock server in a thread bound to port 0 (OS-assigned).
 
-
-def _free_port() -> int:
-    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
+    Eliminates the free-port race entirely: no close-then-rebind window,
+    and the OS-chosen port is read back from the listening socket.
+    """
+    from recordweb.replay.mock_server import ReplayConfig, create_app as mock_app
+    cfg = ReplayConfig(strict_sequence=strict_sequence)
+    server = uvicorn.Server(uvicorn.Config(mock_app(bundle_root, cfg),
+                                           host="127.0.0.1", port=0, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 10
+    while not server.started and time.time() < deadline:
+        time.sleep(0.05)
+    if not server.started:
+        raise RuntimeError("replay server failed to start")
+    port = server.servers[0].sockets[0].getsockname()[1]
+    return {"server": server, "thread": thread, "port": port}
 
 
 def create_app(recordings_dir) -> FastAPI:
@@ -89,6 +99,11 @@ def create_app(recordings_dir) -> FastAPI:
             return FileResponse(_STATIC / name)
         app.get(f"/static/{asset}")(_asset)
 
+    @app.get("/static/vendor/rrweb.min.js")
+    def _rrweb_vendor():
+        from recordweb.recorder.playwright_recorder import RRWEB_VENDOR
+        return FileResponse(RRWEB_VENDOR / "rrweb.min.js", media_type="application/javascript")
+
     @app.get("/api/bundles")
     def list_bundles():
         out = []
@@ -125,6 +140,31 @@ def create_app(recordings_dir) -> FastAPI:
         if e is None:
             raise HTTPException(404, "entry not found")
         return entry_view(bundle, e, redacted)
+
+    @app.get("/api/bundles/{bundle_id}/rrweb-events")
+    def rrweb_events(bundle_id: str):
+        return get_bundle(bundle_id).jsonl("rrweb.jsonl")
+
+    @app.get("/api/bundles/{bundle_id}/rrweb-player")
+    def rrweb_player(bundle_id: str):
+        get_bundle(bundle_id)  # 404 check
+        from fastapi.responses import HTMLResponse
+        html = """<!doctype html><meta charset=utf-8><title>rrweb replay</title>
+<script src="/static/vendor/rrweb.min.js"></script>
+<div id="stage"></div><p id="msg">loading rrweb events…</p>
+<script>
+fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(events=>{
+  if(!events.length){document.getElementById('msg').textContent='no rrweb events in this bundle (record with rrweb enabled)';return;}
+  if(window.rrweb && rrweb.Replayer){
+    const replayer = new rrweb.Replayer(events,{root:document.getElementById('stage')});
+    document.getElementById('msg').textContent='rrweb replay — ' + events.length + ' events';
+    replayer.play();
+  } else {
+    document.getElementById('msg').textContent = events.length + ' rrweb events loaded (Replayer unavailable in this bundle build)';
+  }
+});
+</script>"""
+        return HTMLResponse(html)
 
     @app.get("/api/bundles/{bundle_id}/catalog")
     def catalog(bundle_id: str):
@@ -178,27 +218,38 @@ def create_app(recordings_dir) -> FastAPI:
         state["recorder_id"] = None
         return {"stopped": True, "id": bundle_id}
 
+    @app.post("/api/record/status")
+    @app.get("/api/record/status")
+    def record_status():
+        proc = state.get("recorder")
+        running = proc is not None and proc.poll() is None
+        if proc is not None and not running:
+            state["recorder"] = None  # died on its own: UI must not show running
+            state["recorder_id"] = None
+        replay = state.get("replay")
+        replay_running = bool(replay and replay["thread"].is_alive())
+        return {"running": running, "id": state.get("recorder_id"),
+                "pid": getattr(proc, "pid", None), "replay_running": replay_running}
+
     @app.post("/api/bundles/{bundle_id}/replay")
     def replay_start(bundle_id: str, strict_sequence: bool = False):
         get_bundle(bundle_id)  # 404 check
-        proc = state.get("replay")
-        if proc is not None and proc.poll() is None:
+        current = state.get("replay")
+        if current is not None and current["thread"].is_alive():
             raise HTTPException(409, "replay already running")
-        port = _free_port()
-        state["replay"] = _spawn_replay(recordings, bundle_id, port, strict_sequence)
-        state["replay_port"] = port
+        state["replay"] = _start_replay_inprocess(recordings / bundle_id, strict_sequence)
+        port = state["replay"]["port"]
         return {"port": port, "url": f"http://127.0.0.1:{port}"}
 
     @app.post("/api/bundles/{bundle_id}/replay/stop")
     def replay_stop(bundle_id: str):
-        proc = state.get("replay")
-        if proc is not None:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
+        current = state.get("replay")
+        stopped = current is not None
+        if current is not None:
+            current["server"].should_exit = True
+            current["thread"].join(timeout=5)
             state["replay"] = None
-        return {"stopped": proc is not None}
+        return {"stopped": stopped}
 
     @app.post("/api/bundles/import")
     async def import_zip(file: UploadFile = File(...)):

@@ -21,6 +21,7 @@ def main(argv=None) -> int:
     p = sub.add_parser("record", help="open a browser and record a session")
     p.add_argument("--url", required=True)
     p.add_argument("--bundle", required=True)
+    p.add_argument("--rrweb", action="store_true", help="also capture rrweb DOM session events")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--headed", action="store_true", default=True)
     g.add_argument("--headless", action="store_true")
@@ -33,6 +34,20 @@ def main(argv=None) -> int:
 
     p = sub.add_parser("list", help="list recorded bundles")
     p.add_argument("--recordings", default="recordings")
+
+    p = sub.add_parser("mitm", help="record via mitmproxy (any browser/app through the proxy)")
+    p.add_argument("--bundle", required=True)
+    p.add_argument("--listen-port", type=int, default=8080)
+
+    p = sub.add_parser("encrypt", help="encrypt a bundle with a passphrase")
+    p.add_argument("bundle")
+    p.add_argument("--out", required=True)
+    p.add_argument("--passphrase-env", default="RW_PASSPHRASE")
+
+    p = sub.add_parser("decrypt", help="decrypt an encrypted bundle archive")
+    p.add_argument("archive")
+    p.add_argument("--out", required=True)
+    p.add_argument("--passphrase-env", default="RW_PASSPHRASE")
 
     p = sub.add_parser("export", help="export a bundle or single entry")
     p.add_argument("bundle")
@@ -50,7 +65,8 @@ def main(argv=None) -> int:
         uvicorn.run(create_app(args.recordings), host=args.host, port=args.port)
     elif args.cmd == "record":
         from recordweb.recorder.playwright_recorder import RecorderSession
-        rec = RecorderSession(Path(args.bundle), args.url, headed=not args.headless)
+        rec = RecorderSession(Path(args.bundle), args.url, headed=not args.headless,
+                              rrweb=args.rrweb)
         rec.start()
         print(f"Recording into {args.bundle} -- close the browser, press Enter via STOP file, or Ctrl+C to stop.")
         try:
@@ -73,6 +89,33 @@ def main(argv=None) -> int:
             if d.is_dir() and d.name.endswith(".record"):
                 b = read_bundle(d)
                 print(f"{d.name}  entries={b.manifest.get('stats', {}).get('entries', '?')}  {b.manifest.get('start_url', '')}")
+    elif args.cmd == "mitm":
+        import os
+        import shutil
+        import subprocess
+        mitmdump = shutil.which("mitmdump")
+        if not mitmdump:
+            print("mitmproxy is not installed. Install with: pip install \"recordweb[mitm]\"", file=sys.stderr)
+            return 2
+        addon = Path(__file__).parent / "recorder" / "mitm_addon.py"
+        env = {**os.environ, "RW_BUNDLE": str(Path(args.bundle))}
+        print(f"mitmproxy listening on 127.0.0.1:{args.listen_port} -> {args.bundle}")
+        print("Point your browser proxy at 127.0.0.1:%d and install the CA at http://mitm.it" % args.listen_port)
+        return subprocess.run([mitmdump, "-s", str(addon), "--listen-port", str(args.listen_port),
+                               "--listen-host", "127.0.0.1"], env=env).returncode
+    elif args.cmd in ("encrypt", "decrypt"):
+        import os
+        from recordweb.bundle.crypto import decrypt_bundle, encrypt_bundle
+        passphrase = os.environ.get(args.passphrase_env, "")
+        if not passphrase:
+            print(f"passphrase env var {args.passphrase_env} is empty", file=sys.stderr)
+            return 2
+        if args.cmd == "encrypt":
+            encrypt_bundle(args.bundle, args.out, passphrase)
+            print(f"Wrote {args.out}")
+        else:
+            out = decrypt_bundle(args.archive, args.out, passphrase)
+            print(f"Restored to {out}")
     elif args.cmd == "export":
         bundle = read_bundle(args.bundle)
         try:

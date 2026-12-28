@@ -76,7 +76,7 @@ def find_variables(bundle) -> list[dict]:
             if not used:
                 continue
             var = found.setdefault((key, s), {
-                "name": key or "value", "value_hint": s[:4] + "…", "value": s,
+                "name": key or "value", "value_hint": f"<{len(s)} chars>", "value": s,
                 "from_seq": entry.get("seq"), "used_in_seqs": []})
             for u in used:
                 if u not in var["used_in_seqs"]:

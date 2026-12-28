@@ -12,10 +12,12 @@ dependencies = [
     "fastapi>=0.110",
     "uvicorn>=0.29",
     "httpx>=0.27",
+    "cryptography>=42",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+mitm = ["mitmproxy>=11"]
 
 [project.scripts]
 recordweb = "recordweb.cli:main"
@@ -24,7 +26,7 @@ recordweb = "recordweb.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"recordweb.recorder" = ["*.js"]
+"recordweb.recorder" = ["*.js", "vendor/*.js", "vendor/*.txt"]
 "recordweb.server" = ["static/*.html", "static/*.js", "static/*.css"]
 
 [tool.pytest.ini_options]

@@ -69,11 +69,25 @@ storage-state.json  cookies + storage ของเบราว์เซอร์
 - ใช้บันทึกเฉพาะ session ของตัวเองเท่านั้น และเคารพข้อกำหนดการใช้งาน (ToS)
   ของเว็บไซต์ต้นทาง — โปรแกรมนี้ไม่ bypass captcha/bot-detection/คิวใด ๆ ทั้งสิ้น
 
-## ข้อจำกัดปัจจุบัน (Phase 2 ที่ยังไม่ทำ)
+## โหมดเสริม (Phase 2)
 
-- บันทึกผ่านหน้าต่าง Chromium ที่แอพเปิดให้เท่านั้น (ยังไม่ใช่ Chrome ทุกตัวผ่าน MITM proxy)
-- ไม่มี session-replay แบบ rrweb (ใช้ trace + วิดีโอ + screenshot แทน)
-- Bundle ยังไม่มีการเข้ารหัสด้วย passphrase — เก็บไว้เฉพาะในเครื่อง
+```powershell
+# บันทึกผ่าน MITM proxy (เบราว์เซอร์/แอพอื่นชี้ proxy มาที่เครื่องนี้ ต้องลง CA cert)
+pip install -e ".[mitm]"
+python -m recordweb mitm --bundle recordings/via-proxy.record --listen-port 8080
+
+# บันทึก rrweb DOM events เพิ่ม (ดูย้อนหลังที่ /api/bundles/<id>/rrweb-player)
+python -m recordweb record --url https://example.com --bundle recordings/rr.record --rrweb
+
+# เข้ารหัส bundle ด้วย passphrase ก่อนแชร์/เก็บ (ตั้งรหัสผ่านใน env RW_PASSPHRASE)
+python -m recordweb encrypt recordings/rr.record --out rr.zip.enc
+python -m recordweb decrypt rr.zip.enc --out recordings/restored
+```
+
+## ข้อจำกัดปัจจุบัน
+
+- หน้า rrweb player ใช้ `Replayer` เมื่อ bundle มีให้ (ไฟล์ vendor เป็น rrweb v1
+  สำหรับบันทึก) — ขาดตัวนั้นจะแสดงจำนวน events แทนภาพ replay
 - OpenAPI ที่สร้างเป็น *ร่างจากการอนุมานตัวอย่างจริง* ต้องตรวจทานก่อนใช้จริง
 
 ## พัฒนา / ทดสอบ
