@@ -36,6 +36,11 @@ def main(argv=None) -> int:
     p.add_argument("--port", type=int, default=8766)
     p.add_argument("--strict-sequence", action="store_true")
 
+    p = sub.add_parser("replay-browser", help="open the recorded site in a browser and click through it (offline)")
+    p.add_argument("--bundle", required=True)
+    p.add_argument("--url", default="")
+    p.add_argument("--headless", action="store_true")
+
     p = sub.add_parser("list", help="list recorded bundles")
     p.add_argument("--recordings", default="recordings")
 
@@ -99,6 +104,21 @@ def main(argv=None) -> int:
         from recordweb.replay.mock_server import ReplayConfig, create_app
         cfg = ReplayConfig(strict_sequence=args.strict_sequence)
         uvicorn.run(create_app(args.bundle, cfg), host=args.host, port=args.port)
+    elif args.cmd == "replay-browser":
+        from recordweb.replay.browser_replay import BrowserReplaySession
+        with BrowserReplaySession(args.bundle, start_url=args.url or None,
+                                  headed=not args.headless) as session:
+            print(f"Browser replay เปิดที่ {session.start_url}")
+            print("คลิกหน้าเว็บได้ตามปกติ ทุก request ถูกตอบจาก bundle ในเครื่อง (offline)")
+            print("ปิดหน้าต่างเบราว์เซอร์หรือกด Ctrl+C เพื่อจบ")
+            try:
+                session.wait_until_closed()
+            except KeyboardInterrupt:
+                pass
+            m = session.matcher
+            print(f"ตอบจาก bundle: {m.served} รายการ, ไม่ตรง/ถูกบล็อก: {m.missed} รายการ")
+            for u in sorted(m.unmatched)[:10]:
+                print(f"  ไม่พบใน recording: {u}")
     elif args.cmd == "list":
         root = Path(args.recordings)
         if not root.exists():

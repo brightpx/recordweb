@@ -46,6 +46,9 @@ python -m recordweb export recordings/my.record --format curl --seq 12 --out get
 python -m recordweb export recordings/my.record --format openapi --out api.json
 python -m recordweb replay recordings/my.record --port 8766            # mock offline
 python -m recordweb replay recordings/my.record --port 8766 --strict-sequence
+
+# เล่นซ้ำแบบเห็นหน้าเว็บจริงและคลิกได้ (เบราว์เซอร์ตอบทุกอย่างจาก bundle, offline)
+python -m recordweb replay-browser --bundle recordings/my.record --url "https://www.popmart.com/en-TH/user/login?redirect=/account"
 ```
 
 ## รูปแบบ Bundle (`.record/`)

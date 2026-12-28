@@ -1,0 +1,83 @@
+"""Browser replay: smart matching (cookie/body-aware) + real clickable page."""
+import threading
+import time
+
+import pytest
+import uvicorn
+
+from recordweb.bundle.reader import read_bundle
+from recordweb.bundle.writer import BundleWriter
+from recordweb.replay.browser_replay import BrowserReplaySession, BundleMatcher
+from test_recorder import base_url  # noqa: F401  (shared fixture)
+
+API = "https://prod-apac-api.popmart.com"
+
+
+def _auth_bundle(tmp_path):
+    w = BundleWriter(tmp_path / "auth.record", meta={})
+    def e(seq, method, url, resp, status=200, cookie=None, req_body=None):
+        headers = []
+        if cookie:
+            headers.append({"name": "Cookie", "value": cookie})
+        ent = {"id": str(seq), "seq": seq, "startedDateTime": "t",
+               "request": {"method": method, "url": url, "headers": headers,
+                           "postData": {"mimeType": "application/json"} if req_body else None},
+               "response": {"status": status,
+                            "headers": [{"name": "Content-Type", "value": "application/json"},
+                                        {"name": "Set-Cookie", "value": "sess=abc123; Path=/"}],
+                            "content": {"mimeType": "application/json"}},
+               "resourceType": "fetch"}
+        w.append_entry(ent, req_body=req_body, resp_body=resp)
+    e(1, "GET", f"{API}/api/auth/get-session", b"null")
+    e(2, "POST", f"{API}/api/auth/sign-in/email", b'{"session":"abc123"}',
+      req_body=b'{"email":"x@y.z","password":"pw"}')
+    e(3, "GET", f"{API}/api/auth/get-session", b'{"user":"logged-in"}', cookie="sess=abc123")
+    e(4, "POST", f"{API}/api/orders", b'{"seat":"A1"}', cookie="sess=abc123", req_body=b'{"seat":"A1"}')
+    e(5, "POST", f"{API}/api/orders", b'{"seat":"B9"}', cookie="sess=abc123", req_body=b'{"seat":"B9"}')
+    w.finalize()
+    return read_bundle(tmp_path / "auth.record")
+
+
+def test_matcher_uses_cookie_and_progression_for_session(tmp_path):
+    m = BundleMatcher(_auth_bundle(tmp_path))
+    pre = m.match("GET", f"{API}/api/auth/get-session", {}, b"")
+    assert pre["seq"] == 1  # no cookie -> pre-login response
+    signin = m.match("POST", f"{API}/api/auth/sign-in/email", {}, b'{"email":"whoever","password":"dummy"}')
+    assert signin["seq"] == 2
+    post = m.match("GET", f"{API}/api/auth/get-session", {"cookie": "sess=abc123"}, b"")
+    assert post["seq"] == 3  # cookie from recorded sign-in -> logged-in response
+
+
+def test_matcher_prefers_body_matching_candidate(tmp_path):
+    m = BundleMatcher(_auth_bundle(tmp_path))
+    hit = m.match("POST", f"{API}/api/orders", {"cookie": "sess=abc123"}, b'{"seat":"B9"}')
+    assert hit["seq"] == 5
+
+
+def test_matcher_ignores_rsc_query_param(tmp_path):
+    m = BundleMatcher(_auth_bundle(tmp_path))
+    hit = m.match("GET", f"{API}/api/auth/get-session?_rsc=whatever123", {}, b"")
+    assert hit is not None and hit["seq"] == 1
+
+
+def test_browser_replay_clickable_fixture_flow(base_url, tmp_path):
+    """Record the fixture with the real recorder, then open the recorded
+    page in a fresh browser and click through login/seats/order — all
+    requests fulfilled offline from the bundle."""
+    pytest.importorskip("playwright")
+    from recordweb.recorder.playwright_recorder import RecorderSession
+    root = tmp_path / "sess.record"
+    with RecorderSession(root, base_url, headed=False, profile_dir=tmp_path / "prof") as rec:
+        rec.page.click("#login"); rec.page.wait_for_timeout(500)
+        rec.page.click("#seats"); rec.page.wait_for_timeout(500)
+        rec.page.click("#order"); rec.page.wait_for_timeout(700)
+
+    with BrowserReplaySession(root, headed=False) as replay:
+        page = replay.page
+        page.wait_for_function("document.getElementById('login') !== null")
+        page.click("#login"); page.wait_for_timeout(600)
+        page.click("#seats"); page.wait_for_timeout(600)
+        page.click("#order"); page.wait_for_timeout(800)
+        out = page.inner_text("#out")
+    assert "ORD-918273" in out, out
+    assert replay.matcher.served >= 3
