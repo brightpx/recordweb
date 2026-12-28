@@ -11,7 +11,8 @@ def test_midnight_theme_and_layout(tmp_path):
     for element_id in ("status-pill", "record-panel", "bundle-list", "stats-cards",
                        "catalog-panel", "variables-panel", "entries-table",
                        "inspector", "export-bar", "replay-area", "raw-warning",
-                       "filter-input", "kind-filter", "active-template-chip"):
+                       "filter-input", "kind-filter", "active-template-chip",
+                       "resume-btn", "resume-mode"):
         assert f'id="{element_id}"' in html, element_id
     css = client.get("/static/style.css").text
     assert "--bg:" in css and "#070b16" in css  # midnight background token
@@ -27,6 +28,8 @@ def test_app_js_has_structured_inspector_and_actions(tmp_path):
     # per-entry curl copy/download + bundle-level exports with redaction toggle
     assert "/export/" in js and '"curl"' in js
     assert "redacted" in js
+    # resume-recording button wired to the resume endpoint
+    assert "/api/record/resume" in js
     # replay shows its URL inline (no alert), status polling drives the pill
     assert "replay-area" in js
     assert "pollStatus" in js

@@ -54,6 +54,14 @@ async function loadBundles() {
     li.querySelector(".bid").textContent = b.id;
     li.querySelector(".bmeta").textContent = `${when} · ${b.stats.entries ?? "?"} entries · ${b.start_url || ""}`;
     li.onclick = () => openBundle(b.id);
+    const resumeBtn = document.createElement("button");
+    resumeBtn.className = "btn ghost"; resumeBtn.textContent = "▶ บันทึกต่อ";
+    resumeBtn.title = "บันทึกต่อใน bundle นี้ด้วย MITM + Chrome ปกติ";
+    resumeBtn.onclick = (ev) => {
+      ev.stopPropagation();
+      openBundle(b.id).then(() => resumeRecording(b.id, "mitm"));
+    };
+    li.append(resumeBtn);
     ul.append(li);
   }
 }
@@ -309,6 +317,14 @@ $("#stop").onclick = async () => {
   toast("หยุดบันทึกแล้ว");
   pollStatus(); loadBundles();
 };
+async function resumeRecording(id, mode) {
+  const r = await fetch("/api/record/resume", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id, mode: mode || "mitm" }) });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) { toast("บันทึกต่อไม่สำเร็จ: " + JSON.stringify(d)); return; }
+  toast(`กำลังบันทึกต่อ ${d.id} (${d.mode}) — ทำ flow ในหน้าต่าง Chrome ที่เปิดให้`);
+  pollStatus();
+}
+$("#resume-btn").onclick = () => { if (current) resumeRecording(current, $("#resume-mode").value); };
 $("#refresh").onclick = loadBundles;
 $("#import-file").addEventListener("change", async (e) => {
   const f = e.target.files[0]; if (!f) return;

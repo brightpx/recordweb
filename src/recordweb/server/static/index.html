@@ -67,6 +67,18 @@
         ⚠️ โหมด raw: export และหน้าที่เห็นจะมี token/password จริง — ใช้เฉพาะเครื่องนี้ ห้ามแชร์ไฟล์เหล่านี้
       </div>
 
+      <div class="panel resume-bar">
+        <span><b>บันทึกต่อ</b> <span class="muted">ใน bundle นี้ — ลำดับ entry ต่อจากเดิม ไม่เริ่มใหม่</span></span>
+        <span class="row small">
+          <select id="resume-mode" class="input select">
+            <option value="mitm">MITM + Chrome ปกติ (แนะนำ)</option>
+            <option value="cdp">เกาะ Chrome ที่เปิดอยู่ (CDP)</option>
+            <option value="playwright">เบราว์เซอร์ที่แอพเปิดเอง</option>
+          </select>
+          <button id="resume-btn" class="btn primary">▶ บันทึกต่อ</button>
+        </span>
+      </div>
+
       <div id="stats-cards" class="stats-cards"></div>
 
       <div id="export-bar" class="panel export-bar"></div>

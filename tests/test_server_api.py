@@ -95,6 +95,36 @@ def test_import_zip_bundle(tmp_path):
     assert client.get("/api/bundles/sess1.record/entries").json()[0]["seq"] == 1
 
 
+def test_resume_mitm_mode_spawns_and_clears_stale_stop(tmp_path, monkeypatch):
+    _make_bundle(tmp_path)
+    (tmp_path / "sess1.record" / "STOP").write_text("old", encoding="utf-8")
+    seen = {}
+
+    class FakeProc:
+        pid = 555
+        def poll(self): return None
+        def wait(self, timeout=None): return 0
+    def fake_spawn_mitm(recordings_dir, bundle_id, url):
+        seen["call"] = (bundle_id, url)
+        return FakeProc()
+
+    monkeypatch.setattr(server_app, "_spawn_mitm_chrome", fake_spawn_mitm)
+    client = TestClient(create_app(tmp_path))
+    r = client.post("/api/record/resume", json={"id": "sess1.record", "mode": "mitm"})
+    assert r.status_code == 200, r.text
+    assert r.json()["resumed"] is True and r.json()["mode"] == "mitm"
+    assert seen["call"][0] == "sess1.record"
+    assert not (tmp_path / "sess1.record" / "STOP").exists()
+    assert client.get("/api/record/status").json()["running"] is True
+
+
+def test_resume_unknown_bundle_404_and_bad_mode_400(tmp_path):
+    _make_bundle(tmp_path)
+    client = TestClient(create_app(tmp_path))
+    assert client.post("/api/record/resume", json={"id": "nope.record"}).status_code == 404
+    assert client.post("/api/record/resume", json={"id": "sess1.record", "mode": "bogus"}).status_code == 400
+
+
 def test_unknown_bundle_404(tmp_path):
     client = TestClient(create_app(tmp_path))
     assert client.get("/api/bundles/nope.record/entries").status_code == 404

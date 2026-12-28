@@ -31,11 +31,27 @@ class RecordStart(BaseModel):
     cdp: bool = False
 
 
+class RecordResume(BaseModel):
+    id: str
+    mode: str = "mitm"  # mitm | cdp | playwright
+    url: str = ""
+
+
 def _spawn_recorder(recordings_dir: Path, bundle_id: str, url: str, cdp: bool = False):
     bundle = recordings_dir / bundle_id
     cmd = [sys.executable, "-m", "recordweb", "record", "--url", url, "--bundle", str(bundle)]
     if cdp:
         cmd.append("--cdp")
+    return subprocess.Popen(cmd)
+
+
+def _spawn_mitm_chrome(recordings_dir: Path, bundle_id: str, url: str):
+    """Resume into an existing bundle via mitmproxy + normal Chrome."""
+    bundle = recordings_dir / bundle_id
+    cmd = [sys.executable, "-m", "recordweb", "mitm-chrome",
+           "--bundle", str(bundle), "--listen-port", "8080"]
+    if url:
+        cmd += ["--url", url]
     return subprocess.Popen(cmd)
 
 
@@ -220,6 +236,31 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         state["recorder"] = None
         state["recorder_id"] = None
         return {"stopped": True, "id": bundle_id}
+
+    @app.post("/api/record/resume")
+    def record_resume(body: RecordResume):
+        """Continue recording into an existing bundle (seq numbering resumes
+        from the bundle's last entry in all three modes)."""
+        if body.mode not in ("mitm", "cdp", "playwright"):
+            raise HTTPException(400, f"unknown resume mode {body.mode}")
+        bundle = get_bundle(body.id)  # 404 + .record validation
+        proc = state.get("recorder")
+        if proc is not None and proc.poll() is None:
+            raise HTTPException(409, "a recording is already running")
+        url = body.url or bundle.manifest.get("start_url") or ""
+        stop = recordings / body.id / "STOP"
+        if stop.exists():
+            stop.unlink()  # stale STOP from the previous session
+        if body.mode == "mitm":
+            proc = _spawn_mitm_chrome(recordings, body.id, url)
+        elif body.mode == "cdp":
+            proc = _spawn_recorder(recordings, body.id, url, True)
+        else:
+            proc = _spawn_recorder(recordings, body.id, url, False)
+        state["recorder"] = proc
+        state["recorder_id"] = body.id
+        return {"id": body.id, "pid": getattr(proc, "pid", None),
+                "mode": body.mode, "resumed": True}
 
     @app.post("/api/record/status")
     @app.get("/api/record/status")
