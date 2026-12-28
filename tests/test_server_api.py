@@ -66,7 +66,7 @@ def test_record_start_stop_with_spawn_seam(tmp_path, monkeypatch):
         def terminate(self): calls["terminated"] = True
         def kill(self): calls["killed"] = True
 
-    def fake_spawn(recordings_dir, bundle_id, url):
+    def fake_spawn(recordings_dir, bundle_id, url, cdp=False):
         calls["spawn"] = (bundle_id, url)
         (recordings_dir / bundle_id).mkdir(parents=True, exist_ok=True)
         return FakeProc()

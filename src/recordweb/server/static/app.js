@@ -62,9 +62,11 @@ function renderEntries(qText) {
 $("#filter").addEventListener("input", (e) => renderEntries(e.target.value));
 $("#refresh").onclick = loadBundles;
 $("#start").onclick = async () => {
-  const url = $("#url").value.trim(); if (!url) { alert("ใส่ URL ก่อน"); return; }
+  const url = $("#url").value.trim();
+  const cdp = $("#cdp").checked;
+  if (!url && !cdp) { alert("ใส่ URL ก่อน หรือติ๊กใช้ Chrome ปกติ (CDP)"); return; }
   const r = await fetch("/api/record/start", {method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({url})});
+    body: JSON.stringify({url, cdp})});
   const d = await r.json();
   $("#rec-status").textContent = r.ok ? `กำลังบันทึก ${d.id} — ทำ flow ในหน้าต่างเบราว์เซอร์ที่เปิดขึ้น` : JSON.stringify(d);
   $("#start").disabled = true; $("#stop").disabled = false;

@@ -41,7 +41,7 @@ def test_record_status_endpoint_reports_dead_process(tmp_path, monkeypatch):
         pid = 999
         def poll(self): return 1
         def wait(self, timeout=None): return 1
-    monkeypatch.setattr(server_app, "_spawn_recorder", lambda rec, bid, url: DeadProc())
+    monkeypatch.setattr(server_app, "_spawn_recorder", lambda rec, bid, url, cdp=False: DeadProc())
     client = TestClient(create_app(tmp_path))
     assert client.get("/api/record/status").json()["running"] is False
     r = client.post("/api/record/start", json={"url": "http://o/"})

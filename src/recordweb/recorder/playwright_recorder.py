@@ -60,16 +60,24 @@ def _cookies_from_header(headers: dict) -> list[dict]:
 
 class RecorderSession:
     def __init__(self, bundle_dir, start_url: str, headed: bool = True,
-                 profile_dir=None, viewport=(1280, 800), rrweb: bool = False):
+                 profile_dir=None, viewport=(1280, 800), rrweb: bool = False,
+                 cdp_url: str | None = None):
         self.root = Path(bundle_dir)
         self.start_url = start_url
         self.headed = headed
         self.rrweb = rrweb
+        # When set, attach to an already-running normal Chrome (launched by
+        # the user / `recordweb chrome`) via CDP instead of launching an
+        # automated browser that many sites block.
+        self.cdp_url = cdp_url
+        self._external = cdp_url is not None
+        self._tracing_started = False
         self.profile_dir = Path(profile_dir) if profile_dir else self.root.parent / "profile"
         self.viewport = {"width": viewport[0], "height": viewport[1]}
         self.writer = BundleWriter(self.root, meta={
             "start_url": start_url,
-            "browser": "chromium (playwright)",
+            "browser": "external chrome via CDP" if cdp_url else "chromium (playwright)",
+            "cdp_url": cdp_url or "",
             "started_at": datetime.now(timezone.utc).isoformat(),
         })
         self._pw = None
@@ -87,19 +95,29 @@ class RecorderSession:
     # -- lifecycle ---------------------------------------------------------
     def start(self):
         self._pw = sync_playwright().start()
-        self.profile_dir.mkdir(parents=True, exist_ok=True)
-        video_dir = self.root / "video-temp"
-        self.context = self._pw.chromium.launch_persistent_context(
-            str(self.profile_dir),
-            headless=not self.headed,
-            viewport=self.viewport,
-            record_har_path=str(self.root / "har-raw.har"),
-            record_har_content="embed",
-            record_har_mode="full",
-            record_video_dir=str(video_dir),
-            record_video_size={"width": self.viewport["width"], "height": self.viewport["height"]},
-        )
-        self.context.tracing.start(screenshots=True, snapshots=True)
+        if self._external:
+            self.browser = self._pw.chromium.connect_over_cdp(self.cdp_url)
+            contexts = self.browser.contexts
+            self.context = contexts[0] if contexts else self.browser.new_context()
+        else:
+            self.profile_dir.mkdir(parents=True, exist_ok=True)
+            video_dir = self.root / "video-temp"
+            self.context = self._pw.chromium.launch_persistent_context(
+                str(self.profile_dir),
+                headless=not self.headed,
+                viewport=self.viewport,
+                record_har_path=str(self.root / "har-raw.har"),
+                record_har_content="embed",
+                record_har_mode="full",
+                record_video_dir=str(video_dir),
+                record_video_size={"width": self.viewport["width"], "height": self.viewport["height"]},
+            )
+            self.browser = None
+        try:
+            self.context.tracing.start(screenshots=True, snapshots=True)
+            self._tracing_started = True
+        except Exception:
+            self._tracing_started = False  # not available on attached contexts
         self.context.add_init_script(_COLLECTOR)
         if self.rrweb:
             if not _RRW_PTR.exists():
@@ -114,10 +132,13 @@ class RecorderSession:
         self.context.on("page", self._bind_page)
         self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
         self._bind_page(self.page)  # guarded against double-binding inside
-        try:
-            self.page.goto(self.start_url, wait_until="load", timeout=30000)
-        except Exception:
-            pass  # user may still be navigating; recording continues
+        # External browser: never navigate away from a page the user already
+        # opened; only navigate a blank tab to the start URL.
+        if self.start_url and (not self._external or self.page.url in ("", "about:blank")):
+            try:
+                self.page.goto(self.start_url, wait_until="load", timeout=30000)
+            except Exception:
+                pass  # user may still be navigating; recording continues
         return self
 
     def _next_seq(self):
@@ -350,14 +371,18 @@ class RecorderSession:
             self.context.storage_state(path=str(self.root / "storage-state.json"))
         except Exception:
             pass
-        try:
-            self.context.tracing.stop(path=str(self.root / "trace.zip"))
-        except Exception:
-            pass
-        try:
-            self.context.close()
-        except Exception:
-            pass
+        if self._tracing_started:
+            try:
+                self.context.tracing.stop(path=str(self.root / "trace.zip"))
+            except Exception:
+                pass
+        if not self._external:
+            try:
+                self.context.close()
+            except Exception:
+                pass
+        # External browser: never close it — pw.stop() only disconnects
+        # our driver connection, the user's Chrome keeps running.
         if self._pw:
             self._pw.stop()
         raw_har = self.root / "har-raw.har"

@@ -26,13 +26,16 @@ EXPORT_FORMATS = {"curl", "python", "js", "postman", "openapi", "wiremock", "har
 
 
 class RecordStart(BaseModel):
-    url: str
+    url: str = ""
     headed: bool = True
+    cdp: bool = False
 
 
-def _spawn_recorder(recordings_dir: Path, bundle_id: str, url: str):
+def _spawn_recorder(recordings_dir: Path, bundle_id: str, url: str, cdp: bool = False):
     bundle = recordings_dir / bundle_id
     cmd = [sys.executable, "-m", "recordweb", "record", "--url", url, "--bundle", str(bundle)]
+    if cdp:
+        cmd.append("--cdp")
     return subprocess.Popen(cmd)
 
 
@@ -194,7 +197,7 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         if proc is not None and proc.poll() is None:
             raise HTTPException(409, "a recording is already running")
         bundle_id = "sess-" + datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6] + ".record"
-        state["recorder"] = _spawn_recorder(recordings, bundle_id, body.url)
+        state["recorder"] = _spawn_recorder(recordings, bundle_id, body.url, body.cdp)
         state["recorder_id"] = bundle_id
         return {"id": bundle_id, "pid": getattr(state["recorder"], "pid", None)}
 

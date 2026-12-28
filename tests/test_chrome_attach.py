@@ -1,0 +1,102 @@
+import socket
+import subprocess
+import time
+import urllib.request
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from recordweb.recorder.chrome_launcher import build_chrome_command, find_chrome
+from recordweb.recorder.playwright_recorder import RecorderSession
+from recordweb.bundle.reader import read_bundle
+from recordweb.server import app as server_app
+from recordweb.server.app import create_app
+from test_recorder import base_url  # noqa: F401  (shared fixture)
+
+
+def test_build_chrome_command_uses_debug_port_and_separate_profile():
+    cmd = build_chrome_command(r"C:\Chrome\chrome.exe", r"C:\prof", port=9223, url="http://x/")
+    assert cmd[0] == r"C:\Chrome\chrome.exe"
+    assert "--remote-debugging-port=9223" in cmd
+    assert "--remote-debugging-address=127.0.0.1" in cmd
+    assert any(str(a).startswith("--user-data-dir=") for a in cmd)
+    assert cmd[-1] == "http://x/"
+
+
+def test_find_chrome_returns_path_or_none():
+    found = find_chrome()
+    assert found is None or found.lower().endswith("chrome.exe")
+
+
+def _free_port():
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
+
+
+def _playwright_exe():
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as p:
+        return p.chromium.executable_path
+
+
+def test_cdp_attach_records_and_leaves_browser_running(base_url, tmp_path):
+    port = _free_port()
+    exe = _playwright_exe()
+    proc = subprocess.Popen(
+        [exe, f"--remote-debugging-port={port}", "--remote-debugging-address=127.0.0.1",
+         f"--user-data-dir={tmp_path / 'ext-profile'}", "--no-first-run", "about:blank"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    endpoint = f"http://127.0.0.1:{port}"
+    try:
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            try:
+                with urllib.request.urlopen(endpoint + "/json/version", timeout=2) as r:
+                    if r.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.3)
+        else:
+            pytest.fail("external chromium did not open debugging endpoint")
+
+        root = tmp_path / "cdp.record"
+        rec = RecorderSession(root, base_url, headed=True, cdp_url=endpoint)
+        rec.start()
+        try:
+            rec.page.click("#login"); rec.page.wait_for_timeout(500)
+            rec.page.click("#order"); rec.page.wait_for_timeout(700)
+        finally:
+            rec.stop()
+
+        bundle = read_bundle(root)
+        urls = [e["request"]["url"] for e in bundle.entries()]
+        assert any("/api/login" in u for u in urls)
+        assert any("/api/orders" in u for u in urls)
+        # Browser must STILL be running after stop (we only detached)
+        r = httpx.get(endpoint + "/json/version", timeout=5)
+        assert r.status_code == 200
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            proc.kill()
+
+
+def test_server_record_start_cdp_passthrough(tmp_path, monkeypatch):
+    seen = {}
+
+    class FakeProc:
+        pid = 777
+        def poll(self): return None
+        def wait(self, timeout=None): return 0
+    def fake_spawn(recordings_dir, bundle_id, url, cdp=False):
+        seen["cdp"] = cdp
+        (recordings_dir / bundle_id).mkdir(parents=True, exist_ok=True)
+        return FakeProc()
+
+    monkeypatch.setattr(server_app, "_spawn_recorder", fake_spawn)
+    client = TestClient(create_app(tmp_path))
+    r = client.post("/api/record/start", json={"url": "", "cdp": True})
+    assert r.status_code == 200, r.text
+    assert seen["cdp"] is True

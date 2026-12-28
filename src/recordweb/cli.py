@@ -22,6 +22,8 @@ def main(argv=None) -> int:
     p.add_argument("--url", required=True)
     p.add_argument("--bundle", required=True)
     p.add_argument("--rrweb", action="store_true", help="also capture rrweb DOM session events")
+    p.add_argument("--cdp", nargs="?", const="http://127.0.0.1:9222", default=None,
+                   help="attach to a running Chrome via CDP (see `recordweb chrome`)")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--headed", action="store_true", default=True)
     g.add_argument("--headless", action="store_true")
@@ -34,6 +36,11 @@ def main(argv=None) -> int:
 
     p = sub.add_parser("list", help="list recorded bundles")
     p.add_argument("--recordings", default="recordings")
+
+    p = sub.add_parser("chrome", help="open a normal Chrome window with remote debugging (for --cdp attach)")
+    p.add_argument("--profile", default="recordings/chrome-profile")
+    p.add_argument("--port", type=int, default=9222)
+    p.add_argument("--url", default="")
 
     p = sub.add_parser("mitm", help="record via mitmproxy (any browser/app through the proxy)")
     p.add_argument("--bundle", required=True)
@@ -66,7 +73,7 @@ def main(argv=None) -> int:
     elif args.cmd == "record":
         from recordweb.recorder.playwright_recorder import RecorderSession
         rec = RecorderSession(Path(args.bundle), args.url, headed=not args.headless,
-                              rrweb=args.rrweb)
+                              rrweb=args.rrweb, cdp_url=args.cdp)
         rec.start()
         print(f"Recording into {args.bundle} -- close the browser, press Enter via STOP file, or Ctrl+C to stop.")
         try:
@@ -89,6 +96,16 @@ def main(argv=None) -> int:
             if d.is_dir() and d.name.endswith(".record"):
                 b = read_bundle(d)
                 print(f"{d.name}  entries={b.manifest.get('stats', {}).get('entries', '?')}  {b.manifest.get('start_url', '')}")
+    elif args.cmd == "chrome":
+        from recordweb.recorder.chrome_launcher import launch_chrome
+        try:
+            proc = launch_chrome(args.profile, port=args.port, url=args.url or None)
+        except FileNotFoundError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        print(f"Chrome เปิดแล้ว (pid {proc.pid}) ที่ debugging port {args.port} profile: {args.profile}")
+        print("login/ทำ flow ในหน้าต่างนั้น แล้วรัน:  recordweb record --cdp --url \"\" --bundle <dir>")
+        print("หรือหยุดบันทึกจากเว็บ UI (ปุ่มหยุด) ได้เช่นกัน หน้าต่าง Chrome จะไม่ถูกปิด")
     elif args.cmd == "mitm":
         import os
         import shutil
