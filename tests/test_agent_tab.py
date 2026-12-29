@@ -66,6 +66,58 @@ def test_agent_run_requires_task(tmp_path, monkeypatch):
     assert client.post("/api/agent/run", json={"url": "ftp://x", "task": "t"}).status_code == 400
 
 
+def test_make_agent_uses_local_chromium_browser(monkeypatch):
+    captured = {}
+
+    class FakeBrowser:
+        def __init__(self, *args, **kwargs):
+            captured["browser_args"] = args
+            captured["browser_kwargs"] = kwargs
+
+    class FakeAgent:
+        def __init__(self, **kwargs):
+            captured["agent_kwargs"] = kwargs
+
+    bu = types.ModuleType("browser_use")
+    bu.Agent = FakeAgent
+    bu.Browser = FakeBrowser
+    monkeypatch.setitem(sys.modules, "browser_use", bu)
+    monkeypatch.setitem(sys.modules, "browser_use.llm", types.ModuleType("browser_use.llm"))
+
+    from recordweb.agent.runner import _make_agent
+    _make_agent("do things", "https://shop.example/", llm=object(), headed=False)
+    assert captured["browser_args"] == ("chromium",)
+    assert captured["browser_kwargs"]["headless"] is True
+    assert "https://shop.example/" in captured["agent_kwargs"]["task"]
+
+
+def test_run_task_surfaces_history_errors(monkeypatch):
+    import asyncio as _aio
+
+    class FakeHistory:
+        history = [object(), object()]
+
+        def is_successful(self):
+            return False
+
+        def final_result(self):
+            return None
+
+        def errors(self):
+            return ["ModelAuthenticationError: 401 Invalid API key"]
+
+    class FakeAgent:
+        async def run(self, max_steps=50):
+            return FakeHistory()
+
+    monkeypatch.setattr("recordweb.agent.runner._make_agent",
+                        lambda *a, **k: FakeAgent())
+    from recordweb.agent.runner import run_task
+    result = _aio.run(run_task("https://x.test/", "t", llm=object()))
+    assert result["steps"] == 2
+    assert "401" in result["error"]
+
+
 def test_build_llm_missing_key_raises(monkeypatch):
     from recordweb.agent.runner import AgentError, build_llm
     for k in ("RW_LLM_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY"):

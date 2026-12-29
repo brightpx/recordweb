@@ -74,7 +74,9 @@ def build_llm(env=None):
 def _make_agent(task, url, llm, headed=True, use_vision=True):
     from browser_use import Agent, Browser
     full_task = f"First go to {url}. Then: {task}" if url else task
-    browser_kw = {"browser": Browser(headless=not headed)}
+    # browser-use 1.0: bare Browser() is a CLOUD browser and rejects
+    # headless=; local Playwright chromium must be requested explicitly.
+    browser_kw = {"browser": Browser("chromium", headless=not headed)}
     try:
         return Agent(task=full_task, llm=llm, use_vision=use_vision, **browser_kw)
     except TypeError:
@@ -83,6 +85,9 @@ def _make_agent(task, url, llm, headed=True, use_vision=True):
 
 async def run_task(url: str, task: str, max_steps: int = 50, headed: bool = True,
                    use_vision: bool = True, llm=None) -> dict:
+    # Local-first: opt out of browser-use anonymized telemetry by default
+    # (it would otherwise send visited URLs/final results off-machine).
+    os.environ.setdefault("ANONYMIZED_TELEMETRY", "false")
     llm = llm if llm is not None else build_llm()
     agent = _make_agent(task, url, llm, headed=headed, use_vision=use_vision)
     history = await agent.run(max_steps=max_steps)
@@ -98,6 +103,12 @@ async def run_task(url: str, task: str, max_steps: int = 50, headed: bool = True
         pass
     try:
         result["steps"] = len(history.history)
+    except Exception:
+        pass
+    try:
+        errs = history.errors()
+        if errs:
+            result["error"] = str(errs[-1])[:500]
     except Exception:
         pass
     return result
