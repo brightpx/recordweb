@@ -10,6 +10,7 @@ import base64
 import json
 import os
 import re
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -110,6 +111,8 @@ class BundleAddon:
         self.click_mode = os.environ.get("RW_CLICK_MODE") == "1"
         self._start_mono = time.monotonic()
         self._collector_cache = None
+        self._beacon_port = 18765
+        self._beacon_server = None
         self._click_seq = 0
         _clicks = Path(bundle_dir) / "clicks.jsonl"
         if _clicks.exists():
@@ -119,10 +122,70 @@ class BundleAddon:
                 except Exception:
                     continue
 
+        if self.click_mode:
+            try:
+                self._beacon_port = int(os.environ.get("RW_BEACON_PORT", "18765"))
+            except Exception:
+                pass
+            self._start_beacon_server()
+
+    def _record_click(self, payload):
+        if not isinstance(payload, dict):
+            return
+        self._click_seq += 1
+        row = {k: v for k, v in payload.items() if k != "t"}
+        row["seq"] = self._click_seq
+        row["t_offset_ms"] = int((time.monotonic() - self._start_mono) * 1000)
+        self.writer.append_jsonl("clicks.jsonl", row)
+
+    def _start_beacon_server(self):
+        """Loopback receiver for collector beacons. HTTPS pages may fetch
+        http://127.0.0.1 (potentially trustworthy) and Chrome bypasses the
+        proxy for loopback, so clicks never touch the network. CORS/PNA
+        headers let the public-origin page fetch it."""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        addon = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _cors(self):
+                origin = self.headers.get("Origin", "*")
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Access-Control-Allow-Credentials", "true")
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+                self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers",
+                                 self.headers.get("Access-Control-Request-Headers", "Content-Type"))
+
+            def do_OPTIONS(self):
+                self.send_response(204); self._cors()
+                self.send_header("Content-Length", "0"); self.end_headers()
+
+            def do_POST(self):
+                if not self.path.startswith("/clicks"):
+                    self.send_response(404); self.end_headers(); return
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b""
+                try:
+                    addon._record_click(json.loads(raw or b"{}"))
+                except Exception:
+                    pass
+                self.send_response(204); self._cors()
+                self.send_header("Content-Length", "0"); self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        try:
+            self._beacon_server = ThreadingHTTPServer(("127.0.0.1", self._beacon_port), Handler)
+            threading.Thread(target=self._beacon_server.serve_forever, daemon=True).start()
+        except Exception:
+            self._beacon_server = None
+
     def _collector_bytes(self) -> bytes:
         if self._collector_cache is None:
             src = Path(__file__).with_name("collector.js").read_text(encoding="utf-8")
-            prefix = "window.__rwClickOptions={transport:'beacon'};"
+            prefix = ("window.__rwClickOptions={transport:'beacon',beacon_url:"
+                      "'http://127.0.0.1:%d/clicks'};" % self._beacon_port)
             self._collector_cache = (prefix + src).encode()
         return self._collector_cache
 
@@ -140,11 +203,7 @@ class BundleAddon:
             return False
         if not isinstance(payload, dict):
             return False
-        self._click_seq += 1
-        row = {k: v for k, v in payload.items() if k != "t"}
-        row["seq"] = self._click_seq
-        row["t_offset_ms"] = int((time.monotonic() - self._start_mono) * 1000)
-        self.writer.append_jsonl("clicks.jsonl", row)
+        self._record_click(payload)
         try:
             from mitmproxy import http as _http
             flow.response = _http.Response.make(204)
@@ -210,6 +269,11 @@ class BundleAddon:
             pass
 
     def done(self):
+        if self._beacon_server is not None:
+            try:
+                self._beacon_server.shutdown()
+            except Exception:
+                pass
         self.writer.finalize()
 
 

@@ -83,6 +83,35 @@ def test_mitm_injection_strips_csp_but_keeps_stored_body(tmp_path):
     assert b"__rwInstalled" not in (read_bundle(tmp_path / "csp.record").blob_for(stored, "response") or b"")
 
 
+def test_mitm_loopback_beacon_server_receives_clicks(tmp_path, monkeypatch):
+    import httpx
+    import socket as _socket
+    from recordweb.recorder.mitm_addon import BundleAddon
+
+    s = _socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+    monkeypatch.setenv("RW_CLICK_MODE", "1")
+    monkeypatch.setenv("RW_BEACON_PORT", str(port))
+    addon = BundleAddon(tmp_path / "beacon.record")
+    try:
+        assert addon._beacon_server is not None
+        pre = httpx.request("OPTIONS", f"http://127.0.0.1:{port}/clicks",
+                            headers={"Origin": "https://www.popmart.com",
+                                     "Access-Control-Request-Method": "POST",
+                                     "Access-Control-Request-Private-Network": "true"},
+                            timeout=10)
+        assert pre.status_code == 204
+        assert pre.headers.get("access-control-allow-private-network") == "true"
+        r = httpx.post(f"http://127.0.0.1:{port}/clicks",
+                       content=b'{"type":"click","selector":{"css":"#login"}}',
+                       headers={"Origin": "https://www.popmart.com", "Content-Type": "text/plain"},
+                       timeout=10)
+        assert r.status_code == 204
+    finally:
+        addon.done()
+    rows = (tmp_path / "beacon.record" / "clicks.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(rows) == 1 and "#login" in rows[0]
+
+
 def test_mitm_click_beacon_writes_clicks(tmp_path):
     from recordweb.recorder.mitm_addon import BundleAddon
     addon = BundleAddon(tmp_path / "mitm-clicks.record")

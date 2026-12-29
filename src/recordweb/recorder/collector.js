@@ -12,11 +12,11 @@
                       viewport: { w: window.innerWidth, h: window.innerHeight }, ...obj };
     try {
       if (opts.transport === "beacon") {
-        // https (not http): HTTPS pages block http fetches as mixed
-        // content. The MITM proxy terminates TLS for this host with its
-        // own CA (installed in the recorded browser) and the addon
-        // intercepts the request before anything leaves the machine.
-        fetch("https://recordweb.invalid/clicks", {
+        // Loopback beacon receiver started by the MITM addon. Loopback is
+        // a secure context, so HTTPS pages may fetch it (no mixed-content
+        // block), and Chrome bypasses the proxy for loopback so it lands
+        // directly on the recorder, never on the network.
+        fetch(opts.beacon_url || "https://recordweb.invalid/clicks", {
           method: "POST", body: JSON.stringify(payload), keepalive: true,
         }).catch(() => {});
       } else {
