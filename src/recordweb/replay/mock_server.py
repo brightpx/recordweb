@@ -88,10 +88,15 @@ def create_app(bundle_root, config: ReplayConfig | None = None) -> FastAPI:
         from fastapi.responses import HTMLResponse
         import html as _html
         paths, seen = [], set()
-        for e in entries:
-            p = urlsplit((e.get("request") or {}).get("url", "")).path
-            if p and p not in seen:
-                seen.add(p); paths.append(p)
+        # HTML pages first (navigable), then everything else, in record order
+        for want_html in (True, False):
+            for e in entries:
+                mime = (((e.get("response") or {}).get("content") or {}).get("mimeType") or "")
+                if ("html" in mime) != want_html:
+                    continue
+                p = urlsplit((e.get("request") or {}).get("url", "")).path
+                if p and p not in seen:
+                    seen.add(p); paths.append(p)
         items = "".join(f'<li><a href="{_html.escape(p, quote=True)}">{_html.escape(p)}</a></li>'
                         for p in paths[:60])
         return HTMLResponse(
