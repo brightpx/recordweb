@@ -67,6 +67,15 @@ def main(argv=None) -> int:
     p.add_argument("--report", default="")
     p.add_argument("--headed", action="store_true")
 
+    p = sub.add_parser("scan", help="auto-crawl a site, recording each page as its own sub-session bundle")
+    p.add_argument("--url", required=True)
+    p.add_argument("--out", default="", help="output dir (default recordings/scan-<domain>-<timestamp>)")
+    p.add_argument("--max-pages", type=int, default=20)
+    p.add_argument("--max-depth", type=int, default=2)
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--headed", action="store_true", help="show the browser while scanning")
+    g.add_argument("--headless", action="store_true", default=True)
+
     p = sub.add_parser("list", help="list recorded bundles")
     p.add_argument("--recordings", default="recordings")
 
@@ -190,6 +199,18 @@ def main(argv=None) -> int:
             Path(args.report).write_text(_json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
             print(f"report: {args.report}")
         return 0 if s["failed"] == 0 else 1
+    elif args.cmd == "scan":
+        from datetime import datetime as _dt
+        from recordweb.recorder.scanner import ScanConfig, reg_domain, scan_site
+        from urllib.parse import urlsplit as _us
+        out = args.out or ("recordings/scan-" + reg_domain(_us(args.url).hostname or "site")
+                           + "-" + _dt.now().strftime("%Y%m%d-%H%M%S"))
+        manifest = scan_site(ScanConfig(
+            seed_url=args.url, out_dir=out, max_pages=args.max_pages,
+            max_depth=args.max_depth, headed=args.headed))
+        print(f"scan done: {manifest['scanned']}/{manifest['total']} pages ok -> {out}")
+        print(f"manifest: {Path(out) / 'scan.json'}")
+        return 0 if manifest["scanned"] else 1
     elif args.cmd == "list":
         root = Path(args.recordings)
         if not root.exists():
