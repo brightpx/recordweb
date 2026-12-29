@@ -99,9 +99,16 @@ async function loadBundles() {
       li.className = "bundle-item" + (b.id === current ? " active" : "");
       li.style.animationDelay = `${idx * 45}ms`;
       const when = b.created_at ? new Date(b.created_at).toLocaleString("th-TH") : "";
-      li.innerHTML = `<div class="bid"></div><div class="bmeta"></div>`;
+      li.innerHTML = `<div class="bid"></div><div class="burl"></div><div class="bmeta"></div>`;
       li.querySelector(".bid").textContent = b.id;
-      li.querySelector(".bmeta").textContent = `${when} · ${b.stats.entries ?? "?"} entries · ${b.start_url || ""}`;
+      const burlEl = li.querySelector(".burl");
+      if (b.start_url) {
+        burlEl.textContent = b.start_url;
+        burlEl.title = b.start_url;
+      } else {
+        burlEl.hidden = true;
+      }
+      li.querySelector(".bmeta").textContent = `${when} · ${b.stats.entries ?? "?"} entries`;
       li.onclick = () => openBundle(b.id);
       // Per-card delete (two-step inline confirm on the button itself).
       const delBtn = document.createElement("button");
@@ -214,7 +221,7 @@ async function openBundle(id) {
     apiFetch(`/api/bundles/${id}/entries?redacted=${redacted()}`).then(r => r.json()),
   ]);
   const m = detail.manifest || {};
-  $("#detail-meta").textContent = [m.start_url, m.created_at && new Date(m.created_at).toLocaleString("th-TH")].filter(Boolean).join(" · ");
+  $("#detail-meta").textContent = [detail.start_url || m.start_url, m.created_at && new Date(m.created_at).toLocaleString("th-TH")].filter(Boolean).join(" · ");
   catalogData = catalog;
   allEntries = entries;
   renderEntries();

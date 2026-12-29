@@ -195,6 +195,29 @@ def test_replay_browser_start_stop_and_status(tmp_path, monkeypatch):
     assert client.get("/api/record/status").json()["browser_replay_running"] is False
 
 
+def test_list_bundles_derives_start_url_when_manifest_empty(tmp_path):
+    """MITM-recorded bundles have an empty manifest start_url; the list
+    and detail APIs must still surface the original page URL (derived
+    from the first HTML document entry) for display in the sidebar."""
+    w = BundleWriter(tmp_path / "mitm1.record", meta={})
+    w.append_entry({
+        "id": "1", "seq": 1, "startedDateTime": "t",
+        "request": {"method": "POST", "url": "https://shop.example/api/track", "headers": []},
+        "response": {"status": 200, "headers": [], "content": {"mimeType": "application/json"}},
+        "resourceType": "fetch"}, resp_body=b"{}")
+    w.append_entry({
+        "id": "2", "seq": 2, "startedDateTime": "t",
+        "request": {"method": "GET", "url": "https://shop.example/th", "headers": []},
+        "response": {"status": 200, "headers": [], "content": {"mimeType": "text/html"}},
+        "resourceType": "document"}, resp_body=b"<!DOCTYPE html><html></html>")
+    w.finalize()
+    client = TestClient(create_app(tmp_path))
+    listed = client.get("/api/bundles").json()
+    assert listed[0]["start_url"] == "https://shop.example/th"
+    detail = client.get("/api/bundles/mitm1.record").json()
+    assert detail["start_url"] == "https://shop.example/th"
+
+
 def test_rename_bundle_renames_directory(tmp_path):
     _make_bundle(tmp_path)
     client = TestClient(create_app(tmp_path))

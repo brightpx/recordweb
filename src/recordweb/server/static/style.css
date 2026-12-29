@@ -76,6 +76,7 @@ h2{font-size:1rem;margin:0 0 .6rem} h3{font-size:.9rem;margin:0 0 .5rem;color:va
 .bundle-item.active{border-color:var(--accent2);box-shadow:0 0 0 1px var(--accent2) inset}
 .bundle-item .bid{font-weight:600;word-break:break-all}
 .bundle-item .bmeta{color:var(--faint);font-size:.8rem;word-break:break-all}
+.bundle-item .burl{color:var(--accent);font-size:.78rem;padding-right:4.6rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
 /* ── detail ── */
 .detail-head{display:flex;justify-content:space-between;align-items:flex-start;gap:1rem;flex-wrap:wrap}

@@ -171,6 +171,39 @@ def create_app(recordings_dir) -> FastAPI:
                 view[key] = redact_text(raw, node.get("mimeType", "")) if (raw and redacted) else raw
         return view
 
+    def bundle_start_url(bundle):
+        """Original page URL for display: manifest value, or derived from
+        the first HTML document entry (MITM bundles leave it empty).
+        Metadata-only derivation — no blob reads, safe for list views."""
+        url = bundle.manifest.get("start_url") or ""
+        if url:
+            return url
+        try:
+            from collections import Counter
+            cands = []
+            for e in bundle.entries():
+                req = e.get("request") or {}
+                if (req.get("method") or "").upper() != "GET":
+                    continue
+                mime = (((e.get("response") or {}).get("content") or {}).get("mimeType") or "").lower()
+                if "html" not in mime and (e.get("resourceType") or "").lower() != "document":
+                    continue
+                u = req.get("url") or ""
+                if not u.startswith(("http://", "https://")):
+                    continue
+                parsed = urlsplit(u)
+                depth = len([s for s in parsed.path.split("/") if s])
+                cands.append((depth, e.get("seq", 0), u, parsed.hostname or ""))
+            if cands:
+                counts = Counter(c[3] for c in cands)
+                host = max({c[3] for c in cands}, key=lambda h: counts[h])
+                cands = sorted(c for c in cands if c[3] == host)
+                return cands[0][2]
+            entries = bundle.entries()
+            return ((entries[0].get("request") or {}).get("url") or "") if entries else ""
+        except Exception:
+            return ""
+
     @app.get("/", response_class=PlainTextResponse)
     def index():
         return FileResponse(_STATIC / "index.html", media_type="text/html")
@@ -192,7 +225,7 @@ def create_app(recordings_dir) -> FastAPI:
             if d.is_dir() and d.name.endswith(".record"):
                 b = read_bundle(d)
                 out.append({"id": d.name, "created_at": b.manifest.get("created_at"),
-                            "start_url": b.manifest.get("start_url"),
+                            "start_url": bundle_start_url(b),
                             "stats": b.manifest.get("stats", {})})
         return out
 
@@ -200,6 +233,7 @@ def create_app(recordings_dir) -> FastAPI:
     def bundle_detail(bundle_id: str):
         bundle = get_bundle(bundle_id)
         return {"id": bundle_id, "manifest": bundle.manifest,
+                "start_url": bundle_start_url(bundle),
                 "entries_count": len(bundle.entries())}
 
     @app.get("/api/bundles/{bundle_id}/entries")
