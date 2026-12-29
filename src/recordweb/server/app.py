@@ -171,6 +171,23 @@ def create_app(recordings_dir) -> FastAPI:
                 view[key] = redact_text(raw, node.get("mimeType", "")) if (raw and redacted) else raw
         return view
 
+    def _reg_domain(host: str) -> str:
+        parts = [p for p in (host or "").split(".") if p]
+        return ".".join(parts[-2:]) if len(parts) > 2 else (host or "")
+
+    def _main_domain(entries) -> str:
+        """Registrable domain with the most entries (all subdomains vote
+        together: www + api + cdn of the real site beat tracker hosts)."""
+        from collections import Counter
+        counts = Counter()
+        for e in entries:
+            u = (e.get("request") or {}).get("url") or ""
+            if u.startswith(("http://", "https://")):
+                host = urlsplit(u).hostname or ""
+                if host:
+                    counts[_reg_domain(host)] += 1
+        return counts.most_common(1)[0][0] if counts else ""
+
     def bundle_start_url(bundle):
         """Original page URL for display: manifest value, or derived from
         the first HTML document entry (MITM bundles leave it empty).
@@ -179,17 +196,7 @@ def create_app(recordings_dir) -> FastAPI:
         if url:
             return url
         try:
-            from collections import Counter
             entries = bundle.entries()
-
-            def _domain(host: str) -> str:
-                parts = [p for p in (host or "").split(".") if p]
-                return ".".join(parts[-2:]) if len(parts) > 2 else host
-
-            domain_counts = Counter(
-                _domain(urlsplit((e.get("request") or {}).get("url") or "").hostname or "")
-                for e in entries
-                if ((e.get("request") or {}).get("url") or "").startswith(("http://", "https://")))
             cands = []
             for e in entries:
                 req = e.get("request") or {}
@@ -208,9 +215,8 @@ def create_app(recordings_dir) -> FastAPI:
                 # Main site = registrable domain with most entries overall
                 # (its API/CDN subdomains included; tracker pixels on
                 # their own domain can outnumber real HTML documents).
-                domain = max({_domain(c[3]) for c in cands},
-                             key=lambda d: domain_counts.get(d, 0))
-                pool = [c for c in cands if _domain(c[3]) == domain]
+                domain = _main_domain(entries)
+                pool = [c for c in cands if _reg_domain(c[3]) == domain] or cands
                 # Shallowest clean URL first (query-laden tracker/beacon
                 # URLs lose to plain page paths at the same depth).
                 pool.sort(key=lambda c: (c[0], 1 if urlsplit(c[2]).query else 0, c[1]))
@@ -220,10 +226,15 @@ def create_app(recordings_dir) -> FastAPI:
             return ""
 
     def _last_page_url(bundle):
-        """URL of the most recent HTML document in the bundle — where a
-        resumed session should reopen the browser (จุดเดิมที่ค้างไว้)."""
+        """URL of the most recent HTML document of the bundle's main
+        domain — where a resumed session should reopen the browser
+        (จุดเดิมที่ค้างไว้). Tracker pixels recorded afterwards (e.g.
+        Google conversion beacons on another domain) must not win."""
         try:
-            for e in reversed(bundle.entries()):
+            entries = bundle.entries()
+            domain = _main_domain(entries)
+            best_url, best_seq = "", -1
+            for e in entries:
                 req = e.get("request") or {}
                 if (req.get("method") or "").upper() != "GET":
                     continue
@@ -231,11 +242,16 @@ def create_app(recordings_dir) -> FastAPI:
                 if "html" not in mime and (e.get("resourceType") or "").lower() != "document":
                     continue
                 u = req.get("url") or ""
-                if u.startswith(("http://", "https://")):
-                    return u
+                if not u.startswith(("http://", "https://")):
+                    continue
+                if domain and _reg_domain(urlsplit(u).hostname or "") != domain:
+                    continue
+                seq = e.get("seq", 0)
+                if seq >= best_seq:
+                    best_url, best_seq = u, seq
+            return best_url
         except Exception:
-            pass
-        return ""
+            return ""
 
     @app.get("/", response_class=PlainTextResponse)
     def index():

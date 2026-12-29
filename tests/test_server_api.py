@@ -157,6 +157,15 @@ def test_resume_opens_at_last_page_url(tmp_path, monkeypatch):
             "request": {"method": "GET", "url": url, "headers": []},
             "response": {"status": 200, "headers": [], "content": {"mimeType": "text/html"}},
             "resourceType": "document"}, resp_body=b"<!DOCTYPE html><html></html>")
+    # A tracker pixel recorded after the last real page must not be
+    # mistaken for the page to reopen on.
+    w.append_entry({
+        "id": "3", "seq": 3, "startedDateTime": "t",
+        "request": {"method": "GET",
+                    "url": "https://www.google.com/measurement/1p-conversion/?random=1",
+                    "headers": []},
+        "response": {"status": 200, "headers": [], "content": {"mimeType": "text/html"}},
+        "resourceType": "document"}, resp_body=b"<html>pixel</html>")
     w.finalize()
     seen = {}
 
