@@ -26,6 +26,10 @@ def main(argv=None) -> int:
                    help="attach to a running Chrome via CDP (see `recordweb chrome`)")
     p.add_argument("--no-collector", action="store_true",
                    help="do not inject the in-page user-action collector (less detectable; no events.jsonl)")
+    p.add_argument("--click-mode", action="store_true",
+                   help="record mouse clicks/inputs to clicks.jsonl for later click playback")
+    p.add_argument("--click-values", action="store_true",
+                   help="with --click-mode, also capture typed values in non-password fields")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--headed", action="store_true", default=True)
     g.add_argument("--headless", action="store_true")
@@ -43,6 +47,21 @@ def main(argv=None) -> int:
     p.add_argument("--port", type=int, default=8766, help="localhost replay port (default)")
     p.add_argument("--origin", action="store_true",
                    help="use the recorded origin URL instead of localhost")
+    p.add_argument("--play-clicks", action="store_true",
+                   help="play back recorded clicks.jsonl with a visible cursor")
+    p.add_argument("--speed", type=float, default=1.0, help="click playback speed multiplier")
+    p.add_argument("--live", action="store_true",
+                   help="play clicks on the REAL website instead of the offline bundle replay")
+
+    p = sub.add_parser("loadtest", help="replay recorded clicks with many virtual users (offline by default)")
+    p.add_argument("--bundle", required=True)
+    p.add_argument("--users", type=int, default=3)
+    p.add_argument("--iterations", type=int, default=2)
+    p.add_argument("--mode", choices=["replay", "live"], default="replay")
+    p.add_argument("--speed", type=float, default=1.0)
+    p.add_argument("--url", default="")
+    p.add_argument("--report", default="")
+    p.add_argument("--headed", action="store_true")
 
     p = sub.add_parser("list", help="list recorded bundles")
     p.add_argument("--recordings", default="recordings")
@@ -58,12 +77,16 @@ def main(argv=None) -> int:
     p.add_argument("--profile", default="recordings/chrome-profile")
     p.add_argument("--url", default="")
     p.add_argument("--ignore-hosts", default="")
+    p.add_argument("--click-mode", action="store_true",
+                   help="inject click collector via the proxy and record clicks.jsonl")
 
     p = sub.add_parser("mitm", help="record via mitmproxy (any browser/app through the proxy)")
     p.add_argument("--bundle", required=True)
     p.add_argument("--listen-port", type=int, default=8080)
     p.add_argument("--ignore-hosts", default="",
                    help="regex of hosts to tunnel WITHOUT decrypting (login still not recorded for those)")
+    p.add_argument("--click-mode", action="store_true",
+                   help="inject click collector via the proxy and record clicks.jsonl")
 
     p = sub.add_parser("encrypt", help="encrypt a bundle with a passphrase")
     p.add_argument("bundle")
@@ -93,7 +116,9 @@ def main(argv=None) -> int:
         from recordweb.recorder.playwright_recorder import RecorderSession
         rec = RecorderSession(Path(args.bundle), args.url, headed=not args.headless,
                               rrweb=args.rrweb, cdp_url=args.cdp,
-                              collector=not args.no_collector)
+                              collector=not args.no_collector,
+                              click_mode=args.click_mode,
+                              click_values=args.click_values)
         rec.start()
         print(f"Recording into {args.bundle} -- close the browser, press Enter via STOP file, or Ctrl+C to stop.")
         try:
@@ -114,9 +139,23 @@ def main(argv=None) -> int:
             stop_file.unlink()
         with BrowserReplaySession(args.bundle, start_url=args.url or None,
                                   headed=not args.headless,
-                                  localhost_port=None if args.origin else args.port) as session:
+                                  localhost_port=None if (args.origin or args.live) else args.port,
+                                  intercept=not args.live) as session:
             print(f"Browser replay เปิดที่ {session.start_url}")
-            print("คลิกหน้าเว็บได้ตามปกติ ทุก request ถูกตอบจาก bundle ในเครื่อง (offline)")
+            if args.live:
+                print("โหมด LIVE: เล่นคลิกบนเว็บจริง (request ออกเน็ตจริง)")
+            else:
+                print("คลิกหน้าเว็บได้ตามปกติ ทุก request ถูกตอบจาก bundle ในเครื่อง (offline)")
+            if args.play_clicks:
+                results = session.play_clicks(speed=args.speed)
+                if not results:
+                    print("ไม่มี clicks.jsonl ใน bundle นี้ — บันทึกใหม่ด้วย --click-mode ก่อน")
+                else:
+                    ok = sum(1 for r in results if r.ok)
+                    print(f"เล่นคลิก: {ok}/{len(results)} ขั้นสำเร็จ")
+                    for r in results:
+                        if not r.ok:
+                            print(f"  ขั้น seq={r.seq} {r.type} ล้มเหลว: {r.error}")
             print("ปิดหน้าต่างเบราว์เซอร์หรือกด Ctrl+C เพื่อจบ")
             try:
                 session.wait_until_closed(stop_file=stop_file)
@@ -126,6 +165,25 @@ def main(argv=None) -> int:
             print(f"ตอบจาก bundle: {m.served} รายการ, ไม่ตรง/ถูกบล็อก: {m.missed} รายการ")
             for u in sorted(m.unmatched)[:10]:
                 print(f"  ไม่พบใน recording: {u}")
+    elif args.cmd == "loadtest":
+        import json as _json
+        from recordweb.loadtest.runner import run_loadtest
+        if args.mode == "live":
+            print("WARNING: LIVE mode จะยิง request ไปเว็บจริง — ใช้กับเว็บ/ระบบของตัวเองเท่านั้น")
+        try:
+            report = run_loadtest(args.bundle, users=args.users, iterations=args.iterations,
+                                  mode=args.mode, speed=args.speed,
+                                  headless=not args.headed, url=args.url or None)
+        except ValueError as exc:
+            print(f"loadtest failed: {exc}", file=sys.stderr)
+            return 2
+        s = report["summary"]
+        print(f"loadtest ({args.mode}): {s['ok']}/{s['total']} iterations ok, "
+              f"error_rate={s['error_rate']}, p50={s['p50_ms']}ms p95={s['p95_ms']}ms max={s['max_ms']}ms")
+        if args.report:
+            Path(args.report).write_text(_json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+            print(f"report: {args.report}")
+        return 0 if s["failed"] == 0 else 1
     elif args.cmd == "list":
         root = Path(args.recordings)
         if not root.exists():
@@ -169,6 +227,8 @@ def main(argv=None) -> int:
         if args.ignore_hosts:
             mitm_cmd += ["--ignore-hosts", args.ignore_hosts]
         env = {**os.environ, "RW_BUNDLE": str(bundle)}
+        if getattr(args, "click_mode", False):
+            env["RW_CLICK_MODE"] = "1"
         mitm_proc = subprocess.Popen(mitm_cmd, env=env)
         # Wait until mitmdump is actually listening before opening Chrome,
         # otherwise the first page load races the proxy and fails.
@@ -213,6 +273,8 @@ def main(argv=None) -> int:
             return 2
         addon = Path(__file__).parent / "recorder" / "mitm_addon.py"
         env = {**os.environ, "RW_BUNDLE": str(Path(args.bundle))}
+        if getattr(args, "click_mode", False):
+            env["RW_CLICK_MODE"] = "1"
         print(f"mitmproxy listening on 127.0.0.1:{args.listen_port} -> {args.bundle}")
         print("Point your browser proxy at 127.0.0.1:%d and install the CA at http://mitm.it" % args.listen_port)
         cmd = [mitmdump, "-s", str(addon), "--listen-port", str(args.listen_port),

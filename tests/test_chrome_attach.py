@@ -139,7 +139,7 @@ def test_server_record_start_cdp_passthrough(tmp_path, monkeypatch):
         pid = 777
         def poll(self): return None
         def wait(self, timeout=None): return 0
-    def fake_spawn(recordings_dir, bundle_id, url, cdp=False):
+    def fake_spawn(recordings_dir, bundle_id, url, cdp=False, click_mode=False):
         seen["cdp"] = cdp
         (recordings_dir / bundle_id).mkdir(parents=True, exist_ok=True)
         return FakeProc()

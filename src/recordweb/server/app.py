@@ -30,43 +30,55 @@ class RecordStart(BaseModel):
     url: str = ""
     headed: bool = True
     cdp: bool = False
+    click_mode: bool = False
 
 
 class RecordResume(BaseModel):
     id: str
     mode: str = "mitm"  # mitm | cdp | playwright
     url: str = ""
+    click_mode: bool = False
 
 
 class ReplayBrowserStart(BaseModel):
     url: str = ""
+    play_clicks: bool = False
+    speed: float = 1.0
 
 
-def _spawn_recorder(recordings_dir: Path, bundle_id: str, url: str, cdp: bool = False):
+def _spawn_recorder(recordings_dir: Path, bundle_id: str, url: str, cdp: bool = False,
+                    click_mode: bool = False):
     bundle = recordings_dir / bundle_id
     cmd = [sys.executable, "-m", "recordweb", "record", "--url", url, "--bundle", str(bundle)]
     if cdp:
         cmd.append("--cdp")
+    if click_mode:
+        cmd.append("--click-mode")
     return subprocess.Popen(cmd)
 
 
-def _spawn_mitm_chrome(recordings_dir: Path, bundle_id: str, url: str):
+def _spawn_mitm_chrome(recordings_dir: Path, bundle_id: str, url: str, click_mode: bool = False):
     """Resume into an existing bundle via mitmproxy + normal Chrome."""
     bundle = recordings_dir / bundle_id
     cmd = [sys.executable, "-m", "recordweb", "mitm-chrome",
            "--bundle", str(bundle), "--listen-port", "8080"]
     if url:
         cmd += ["--url", url]
+    if click_mode:
+        cmd.append("--click-mode")
     return subprocess.Popen(cmd)
 
 
-def _spawn_browser_replay(recordings_dir: Path, bundle_id: str, url: str):
+def _spawn_browser_replay(recordings_dir: Path, bundle_id: str, url: str,
+                          play_clicks: bool = False, speed: float = 1.0):
     """Open a headed Chromium replaying the recorded site (HTML, clickable)."""
     bundle = recordings_dir / bundle_id
     cmd = [sys.executable, "-m", "recordweb", "replay-browser",
            "--bundle", str(bundle)]
     if url:
         cmd += ["--url", url]
+    if play_clicks:
+        cmd += ["--play-clicks", "--speed", str(speed)]
     return subprocess.Popen(cmd)
 
 
@@ -232,7 +244,7 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         if proc is not None and proc.poll() is None:
             raise HTTPException(409, "a recording is already running")
         bundle_id = "sess-" + datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6] + ".record"
-        state["recorder"] = _spawn_recorder(recordings, bundle_id, body.url, body.cdp)
+        state["recorder"] = _spawn_recorder(recordings, bundle_id, body.url, body.cdp, body.click_mode)
         state["recorder_id"] = bundle_id
         return {"id": bundle_id, "pid": getattr(state["recorder"], "pid", None)}
 
@@ -271,11 +283,11 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         if stop.exists():
             stop.unlink()  # stale STOP from the previous session
         if body.mode == "mitm":
-            proc = _spawn_mitm_chrome(recordings, body.id, url)
+            proc = _spawn_mitm_chrome(recordings, body.id, url, body.click_mode)
         elif body.mode == "cdp":
-            proc = _spawn_recorder(recordings, body.id, url, True)
+            proc = _spawn_recorder(recordings, body.id, url, True, body.click_mode)
         else:
-            proc = _spawn_recorder(recordings, body.id, url, False)
+            proc = _spawn_recorder(recordings, body.id, url, False, body.click_mode)
         state["recorder"] = proc
         state["recorder_id"] = body.id
         return {"id": body.id, "pid": getattr(proc, "pid", None),
@@ -343,7 +355,8 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         stop = recordings / bundle_id / "REPLAY_STOP"
         if stop.exists():
             stop.unlink()
-        proc = _spawn_browser_replay(recordings, bundle_id, start_url)
+        proc = _spawn_browser_replay(recordings, bundle_id, start_url,
+                                     body.play_clicks, body.speed)
         parsed = urlsplit(start_url)
         path = parsed.path or "/"
         query = f"?{parsed.query}" if parsed.query else ""

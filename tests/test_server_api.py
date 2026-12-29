@@ -66,7 +66,7 @@ def test_record_start_stop_with_spawn_seam(tmp_path, monkeypatch):
         def terminate(self): calls["terminated"] = True
         def kill(self): calls["killed"] = True
 
-    def fake_spawn(recordings_dir, bundle_id, url, cdp=False):
+    def fake_spawn(recordings_dir, bundle_id, url, cdp=False, click_mode=False):
         calls["spawn"] = (bundle_id, url)
         (recordings_dir / bundle_id).mkdir(parents=True, exist_ok=True)
         return FakeProc()
@@ -104,7 +104,7 @@ def test_resume_mitm_mode_spawns_and_clears_stale_stop(tmp_path, monkeypatch):
         pid = 555
         def poll(self): return None
         def wait(self, timeout=None): return 0
-    def fake_spawn_mitm(recordings_dir, bundle_id, url):
+    def fake_spawn_mitm(recordings_dir, bundle_id, url, click_mode=False):
         seen["call"] = (bundle_id, url)
         return FakeProc()
 
@@ -146,7 +146,7 @@ def test_replay_browser_start_stop_and_status(tmp_path, monkeypatch):
         pid = 888
         def poll(self): return None
         def wait(self, timeout=None): return 0
-    def fake_spawn(recordings_dir, bundle_id, url):
+    def fake_spawn(recordings_dir, bundle_id, url, play_clicks=False, speed=1.0):
         seen["call"] = (bundle_id, url)
         return FakeProc()
 

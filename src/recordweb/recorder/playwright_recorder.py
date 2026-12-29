@@ -61,12 +61,17 @@ def _cookies_from_header(headers: dict) -> list[dict]:
 class RecorderSession:
     def __init__(self, bundle_dir, start_url: str, headed: bool = True,
                  profile_dir=None, viewport=(1280, 800), rrweb: bool = False,
-                 cdp_url: str | None = None, collector: bool = True):
+                 cdp_url: str | None = None, collector: bool = True,
+                 click_mode: bool = False, click_values: bool = False):
         self.root = Path(bundle_dir)
         self.start_url = start_url
         self.headed = headed
         self.rrweb = rrweb
         self.collector = collector
+        self.click_mode = click_mode
+        self.click_values = click_values
+        self._start_mono = None
+        self._click_seq = 0
         # When set, attach to an already-running normal Chrome (launched by
         # the user / `recordweb chrome`) via CDP instead of launching an
         # automated browser that many sites block.
@@ -79,9 +84,19 @@ class RecorderSession:
             "start_url": start_url,
             "browser": "external chrome via CDP" if cdp_url else "chromium (playwright)",
             "cdp_url": cdp_url or "",
-            "collector_injected": bool(collector and not cdp_url),
+            "collector_injected": bool((collector and not cdp_url) or click_mode),
+            "click_mode": click_mode,
+            "click_values": click_values,
             "started_at": datetime.now(timezone.utc).isoformat(),
         })
+        # Resume click numbering on existing bundles too
+        _clicks_file = self.root / "clicks.jsonl"
+        if _clicks_file.exists():
+            for _line in _clicks_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                try:
+                    self._click_seq = max(self._click_seq, int(json.loads(_line).get("seq") or 0))
+                except Exception:
+                    continue
         self._pw = None
         self.context = None
         self.page = None
@@ -96,6 +111,7 @@ class RecorderSession:
 
     # -- lifecycle ---------------------------------------------------------
     def start(self):
+        self._start_mono = time.monotonic()
         self._pw = sync_playwright().start()
         if self._external:
             self.browser = self._pw.chromium.connect_over_cdp(self.cdp_url)
@@ -121,15 +137,19 @@ class RecorderSession:
         # POP MART rejecting the login request). Network capture via CDP
         # events does not need either. Trade-off: no user-action timeline
         # and no trace.zip in external mode.
-        self._collector_enabled = self.collector and not self._external
+        # Click Mode is an explicit opt-in: it injects the collector even
+        # on an external (CDP-attached) browser, overriding the stealthy
+        # default of injecting nothing there.
+        self._collector_enabled = self.click_mode or (self.collector and not self._external)
         if not self._external:
             try:
                 self.context.tracing.start(screenshots=True, snapshots=True)
                 self._tracing_started = True
             except Exception:
                 self._tracing_started = False
-            if self._collector_enabled:
-                self.context.add_init_script(_COLLECTOR)
+        if self._collector_enabled:
+            opts = f"window.__rwClickOptions={{values:{str(self.click_values).lower()}}};"
+            self.context.add_init_script(opts + _COLLECTOR)
         if self.rrweb:
             if not _RRW_PTR.exists():
                 raise FileNotFoundError(f"rrweb vendor bundle missing: {_RRW_PTR}")
@@ -304,7 +324,14 @@ class RecorderSession:
                 pass
         if text.startswith("__RW__"):
             try:
-                self.writer.append_jsonl("events.jsonl", json.loads(text[len("__RW__"):]))
+                payload = json.loads(text[len("__RW__"):])
+                self.writer.append_jsonl("events.jsonl", payload)
+                if self.click_mode and payload.get("type") in ("click", "input", "submit", "nav", "scroll"):
+                    self._click_seq += 1
+                    row = {k: v for k, v in payload.items() if k != "t"}
+                    row["seq"] = self._click_seq
+                    row["t_offset_ms"] = int((time.monotonic() - self._start_mono) * 1000) if self._start_mono else 0
+                    self.writer.append_jsonl("clicks.jsonl", row)
                 return
             except Exception:
                 pass

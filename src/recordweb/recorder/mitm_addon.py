@@ -7,7 +7,10 @@ This module duck-types flows, so conversion logic is testable without
 mitmproxy installed; the addon hooks use mitmproxy's API when present.
 """
 import base64
+import json
 import os
+import re
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -82,6 +85,17 @@ def flow_to_entry(flow, seq: int):
     return entry, (req_body or None), resp_body
 
 
+def inject_collector(content: bytes, script: bytes) -> bytes:
+    """Insert the click-collector script before </body> (once only)."""
+    if b"__rwInstalled" in content or b"recordweb.invalid" in content:
+        return content
+    tag = b"<script>" + script + b"</script>"
+    m = re.search(rb"</body\s*>", content, re.IGNORECASE)
+    if m:
+        return content[:m.start()] + tag + content[m.start():]
+    return content + tag
+
+
 class BundleAddon:
     """mitmproxy addon hooks (loaded with `mitmdump -s mitm_addon.py`)."""
 
@@ -93,6 +107,57 @@ class BundleAddon:
         # Resume numbering when continuing an existing bundle (e.g. after
         # stopping and restarting the proxy) instead of colliding at seq 1.
         self._seq = existing_max_seq(Path(bundle_dir))
+        self.click_mode = os.environ.get("RW_CLICK_MODE") == "1"
+        self._start_mono = time.monotonic()
+        self._collector_cache = None
+        self._click_seq = 0
+        _clicks = Path(bundle_dir) / "clicks.jsonl"
+        if _clicks.exists():
+            for _line in _clicks.read_text(encoding="utf-8", errors="replace").splitlines():
+                try:
+                    self._click_seq = max(self._click_seq, int(json.loads(_line).get("seq") or 0))
+                except Exception:
+                    continue
+
+    def _collector_bytes(self) -> bytes:
+        if self._collector_cache is None:
+            src = Path(__file__).with_name("collector.js").read_text(encoding="utf-8")
+            prefix = "window.__rwClickOptions={transport:'beacon'};"
+            self._collector_cache = (prefix + src).encode()
+        return self._collector_cache
+
+    def handle_click_beacon(self, flow) -> bool:
+        """Collector beacons arrive at recordweb.invalid/clicks — write to
+        clicks.jsonl and answer locally without forwarding anywhere."""
+        req = flow.request
+        if getattr(req, "pretty_host", "") != "recordweb.invalid":
+            return False
+        if not getattr(req, "path", "").startswith("/clicks"):
+            return False
+        try:
+            payload = json.loads(getattr(req, "content", b"") or b"{}")
+        except Exception:
+            return False
+        if not isinstance(payload, dict):
+            return False
+        self._click_seq += 1
+        row = {k: v for k, v in payload.items() if k != "t"}
+        row["seq"] = self._click_seq
+        row["t_offset_ms"] = int((time.monotonic() - self._start_mono) * 1000)
+        self.writer.append_jsonl("clicks.jsonl", row)
+        try:
+            from mitmproxy import http as _http
+            flow.response = _http.Response.make(204)
+        except Exception:
+            pass
+        return True
+
+    def request(self, flow):
+        if self.click_mode:
+            try:
+                self.handle_click_beacon(flow)
+            except Exception:
+                pass
 
     def _next(self):
         self._seq += 1
@@ -102,6 +167,19 @@ class BundleAddon:
         try:
             entry, req_body, resp_body = flow_to_entry(flow, self._next())
             self.writer.append_entry(entry, req_body=req_body, resp_body=resp_body)
+            # Click Mode: inject collector into the live response (the
+            # stored entry above keeps the original body). Best-effort only.
+            if self.click_mode and resp_body:
+                mime = ((entry.get("response") or {}).get("content") or {}).get("mimeType", "")
+                if "html" in mime:
+                    injected = inject_collector(resp_body, self._collector_bytes())
+                    if injected != resp_body:
+                        flow.response.content = injected
+                        try:
+                            if "content-length" in flow.response.headers:
+                                flow.response.headers["content-length"] = str(len(injected))
+                        except Exception:
+                            pass
         except Exception as exc:  # never break the proxied user flow
             self.writer.append_jsonl("errors.jsonl", {"error": str(exc)})
 

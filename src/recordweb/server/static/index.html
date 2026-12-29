@@ -25,6 +25,9 @@
       <label class="check" title="ใช้ Chrome ปกติที่เปิดด้วย recordweb chrome แทนเบราว์เซอร์อัตโนมัติ">
         <input type="checkbox" id="cdp"> ใช้ Chrome ปกติของผม (CDP)
       </label>
+      <label class="check" title="จดการคลิกเมาส์/การพิมพ์ไว้ใน clicks.jsonl เพื่อเล่นกลับและทำ loadtest">
+        <input type="checkbox" id="click-mode"> โหมดคลิกเมาส์ (จดการคลิกไว้เล่นซ้ำ)
+      </label>
       <p class="hint" id="cdp-hint" hidden>เปิด Chrome ก่อนด้วย <code>recordweb chrome</code> แล้วกลับมากดบันทึก — หน้าต่างนั้นจะไม่ถูกปิด</p>
       <div class="row">
         <button id="start" class="btn primary">● เริ่มบันทึก</button>
@@ -71,6 +74,9 @@
       <div class="panel resume-bar">
         <span><b>บันทึกต่อ</b> <span class="muted">ใน bundle นี้ — ลำดับ entry ต่อจากเดิม ไม่เริ่มใหม่</span></span>
         <span class="row small">
+          <label class="check" title="จดการคลิกเมาส์เพิ่มในรอบบันทึกต่อนี้">
+            <input type="checkbox" id="resume-click-mode"> โหมดคลิกเมาส์
+          </label>
           <select id="resume-mode" class="input select">
             <option value="mitm">MITM + Chrome ปกติ (แนะนำ)</option>
             <option value="cdp">เกาะ Chrome ที่เปิดอยู่ (CDP)</option>

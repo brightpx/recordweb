@@ -12,7 +12,8 @@ def test_midnight_theme_and_layout(tmp_path):
                        "catalog-panel", "variables-panel", "entries-table",
                        "inspector", "export-bar", "replay-area", "raw-warning",
                        "filter-input", "kind-filter", "active-template-chip",
-                       "resume-btn", "resume-mode", "progress-bar"):
+                       "resume-btn", "resume-mode", "progress-bar",
+                       "click-mode", "resume-click-mode"):
         assert f'id="{element_id}"' in html, element_id
     css = client.get("/static/style.css").text
     assert "--bg:" in css and "#070b16" in css  # midnight background token
@@ -44,6 +45,8 @@ def test_app_js_has_structured_inspector_and_actions(tmp_path):
     # primary replay button opens the HTML web replay, API mock is secondary
     assert "/replay-browser" in js and "เปิดเว็บ replay" in js
     assert "browser_replay_running" in js
+    # click-playback button in the replay bar
+    assert "เล่นคลิกตาม recording" in js and "play_clicks" in js
     # global progress + busy-button handling wired through apiFetch/setBusy
     assert "apiFetch" in js and "setBusy" in js and "progressBump" in js
     # skeleton placeholders shown while bundles/detail are loading

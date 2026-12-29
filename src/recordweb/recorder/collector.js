@@ -1,12 +1,46 @@
-// RecordWeb injected collector: user-action timeline only.
-// Network capture is authoritative in Python (Playwright); this script
-// records *what the user did* so entries can be correlated by time.
-// Input values are never sent — only field identity + length.
+// RecordWeb injected collector: user-action timeline + click recording.
+// Network capture is authoritative in Python (Playwright) or the MITM
+// addon; this script records *what the user did* so it can be replayed.
+// Click Mode adds selector/point/viewport so playback can find targets
+// again. Input values are masked unless __rwClickOptions.values is set.
 (() => {
   if (window.__rwInstalled) return;
   window.__rwInstalled = true;
+  const opts = window.__rwClickOptions || {};
   const send = (obj) => {
-    try { console.log("__RW__" + JSON.stringify({ t: Date.now(), ...obj })); } catch (e) {}
+    const payload = { t: Date.now(), url: location.href,
+                      viewport: { w: window.innerWidth, h: window.innerHeight }, ...obj };
+    try {
+      if (opts.transport === "beacon") {
+        fetch("http://recordweb.invalid/clicks", {
+          method: "POST", body: JSON.stringify(payload), keepalive: true,
+        }).catch(() => {});
+      } else {
+        console.log("__RW__" + JSON.stringify(payload));
+      }
+    } catch (e) {}
+  };
+  const cssFor = (el) => {
+    if (!el || !(el instanceof Element)) return undefined;
+    if (el.id) return "#" + CSS.escape(el.id);
+    const parts = [];
+    let node = el;
+    while (node && node.nodeType === 1 && parts.length < 5) {
+      let part = node.tagName.toLowerCase();
+      if (node.id) { parts.unshift("#" + CSS.escape(node.id)); break; }
+      const parent = node.parentElement;
+      if (parent) {
+        const sibs = Array.from(parent.children).filter(c => c.tagName === node.tagName);
+        if (sibs.length > 1) part += `:nth-of-type(${sibs.indexOf(node) + 1})`;
+      }
+      parts.unshift(part);
+      node = node.parentElement;
+    }
+    return parts.join(" > ") || undefined;
+  };
+  const clickableOf = (el) => {
+    if (!(el instanceof Element)) return el;
+    return el.closest("button, a, input, select, textarea, label, [role=\"button\"]") || el;
   };
   const describe = (el) => {
     if (!el || !(el instanceof Element)) return {};
@@ -14,18 +48,37 @@
       tag: el.tagName.toLowerCase(),
       id: el.id || undefined,
       name: el.getAttribute("name") || undefined,
-      // innerText only — never el.value (could be a filled password field)
+      css: cssFor(el),
       text: (el.innerText || "").trim().slice(0, 80) || undefined,
     };
   };
-  document.addEventListener("click", (e) => send({ type: "click", ...describe(e.target) }), true);
-  document.addEventListener("input", (e) => {
-    const d = describe(e.target);
-    delete d.text;
-    d.valueLength = (e.target.value || "").length;
-    send({ type: "input", ...d });
+  document.addEventListener("click", (e) => {
+    const target = clickableOf(e.target);
+    send({ type: "click", selector: describe(target),
+           point: { x: Math.round(e.clientX), y: Math.round(e.clientY) } });
   }, true);
-  document.addEventListener("submit", (e) => send({ type: "submit", ...describe(e.target) }), true);
+  const inputTimers = new Map();
+  document.addEventListener("input", (e) => {
+    const el = e.target;
+    if (!(el instanceof Element)) return;
+    const key = cssFor(el) || el.id || "field";
+    clearTimeout(inputTimers.get(key));
+    inputTimers.set(key, setTimeout(() => {
+      const sensitive = el.type === "password"
+        || /(cc-|credit|card|cvv|otp)/i.test(el.autocomplete || "");
+      const value = (opts.values && !sensitive) ? el.value : null;
+      send({ type: "input", selector: describe(el),
+             input: { value, value_length: (el.value || "").length, field_type: el.type },
+             point: { x: Math.round(el.getBoundingClientRect().left + el.getBoundingClientRect().width / 2),
+                      y: Math.round(el.getBoundingClientRect().top + el.getBoundingClientRect().height / 2) } });
+    }, 500));
+  }, true);
+  document.addEventListener("submit", (e) => send({ type: "submit", selector: describe(e.target) }), true);
   window.addEventListener("popstate", () => send({ type: "nav", url: location.href }));
+  let scrollTimer = null;
+  window.addEventListener("scroll", () => {
+    clearTimeout(scrollTimer);
+    scrollTimer = setTimeout(() => send({ type: "scroll", scroll_x: window.scrollX, scroll_y: window.scrollY }), 300);
+  }, true);
   send({ type: "nav", url: location.href });
 })();

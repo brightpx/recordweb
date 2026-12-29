@@ -260,6 +260,23 @@ function renderReplay() {
   };
   area.append(webBtn);
 
+  // Play back the recorded clicks with a visible cursor in the replay window
+  const playBtn = document.createElement("button");
+  playBtn.className = "btn ghost";
+  playBtn.textContent = "▶ เล่นคลิกตาม recording";
+  playBtn.disabled = isWebThis;
+  playBtn.title = isWebThis ? "ปิดเว็บ replay ก่อน แล้วค่อยเล่นคลิก" : "เปิดเว็บ replay แล้วเล่นคลิกที่บันทึกไว้ให้ดู (เคอร์เซอร์วิ่งตาม)";
+  playBtn.onclick = async () => {
+    setBusy(playBtn, true, "กำลังเล่นคลิก…");
+    try {
+      const r = await (await apiFetch(`/api/bundles/${current}/replay-browser`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ play_clicks: true }) })).json();
+      if (!r.url) { toast("เล่นคลิกไม่สำเร็จ: " + JSON.stringify(r)); return; }
+      browserReplayInfo = { bundle: current, url: r.url };
+      renderReplay(); toast("กำลังเล่นคลิกตาม recording ที่ " + r.url);
+    } finally { setBusy(playBtn, false); }
+  };
+  area.append(playBtn);
+
   // Secondary: API-only mock server (JSON responses, no page rendering)
   const apiBtn = document.createElement("button");
   apiBtn.className = "btn ghost" + (isApiThis ? " danger" : "");
@@ -454,7 +471,7 @@ $("#start").onclick = async () => {
   const btn = $("#start");
   setBusy(btn, true, "กำลังเริ่ม…");
   try {
-    const r = await apiFetch("/api/record/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url, cdp }) });
+    const r = await apiFetch("/api/record/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url, cdp, click_mode: $("#click-mode").checked }) });
     const d = await r.json().catch(() => ({}));
     if (!r.ok) { toast("เริ่มบันทึกไม่สำเร็จ: " + JSON.stringify(d)); return; }
     toast(`กำลังบันทึก ${d.id} — ทำ flow ในหน้าต่างเบราว์เซอร์`);
@@ -469,17 +486,17 @@ $("#stop").onclick = async () => {
   } finally { setBusy(btn, false); pollStatus(); loadBundles(); }
 };
 
-async function resumeRecording(id, mode) {
+async function resumeRecording(id, mode, clickMode) {
   const btn = $("#resume-btn");
   setBusy(btn, true, "กำลังบันทึกต่อ…");
   try {
-    const r = await apiFetch("/api/record/resume", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id, mode: mode || "mitm" }) });
+    const r = await apiFetch("/api/record/resume", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id, mode: mode || "mitm", click_mode: !!clickMode }) });
     const d = await r.json().catch(() => ({}));
     if (!r.ok) { toast("บันทึกต่อไม่สำเร็จ: " + JSON.stringify(d)); return; }
     toast(`กำลังบันทึกต่อ ${d.id} (${d.mode}) — ทำ flow ในหน้าต่าง Chrome ที่เปิดให้`);
   } finally { setBusy(btn, false); pollStatus(); }
 }
-$("#resume-btn").onclick = () => { if (current) resumeRecording(current, $("#resume-mode").value); };
+$("#resume-btn").onclick = () => { if (current) resumeRecording(current, $("#resume-mode").value, $("#resume-click-mode").checked); };
 $("#refresh").onclick = loadBundles;
 $("#import-file").addEventListener("change", async (e) => {
   const f = e.target.files[0]; if (!f) return;

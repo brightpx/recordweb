@@ -312,8 +312,11 @@ class BrowserReplaySession:
     recorded page; nothing reaches the network."""
 
     def __init__(self, bundle_root, start_url: str | None = None, headed: bool = True,
-                 localhost_port: int | None = 8766, seed_account: bool = True):
+                 localhost_port: int | None = 8766, seed_account: bool = True,
+                 intercept: bool = True):
         self.seed_account = seed_account
+        self.intercept = intercept
+        self.click_results = []
         self.bundle = bundle_root if isinstance(bundle_root, Bundle) else read_bundle(bundle_root)
         self.matcher = BundleMatcher(self.bundle)
         self.start_url = start_url or default_start_url(self.bundle)
@@ -355,7 +358,8 @@ class BrowserReplaySession:
         self.browser = self._pw.chromium.launch(headless=not self.headed)
         context = self.browser.new_context(viewport={"width": 1280, "height": 900})
         self._context = context
-        context.route("**/*", self._handle_route)
+        if self.intercept:
+            context.route("**/*", self._handle_route)
         if self.seed_account:
             # POP MART's login is two steps: step 1 (enter email) stores the
             # account in sessionStorage['popmart.web.pendingAssistCode'];
@@ -368,10 +372,11 @@ class BrowserReplaySession:
                 context.add_init_script(
                     "try{sessionStorage.setItem('popmart.web.pendingAssistCode',"
                     + json.dumps(email) + ")}catch(e){}")
-        try:
-            context.route_web_socket("**/*", lambda ws: ws.close())
-        except Exception:
-            pass
+        if self.intercept:
+            try:
+                context.route_web_socket("**/*", lambda ws: ws.close())
+            except Exception:
+                pass
         self.page = context.new_page()
         try:
             self.page.goto(self.start_url, wait_until="load", timeout=30000)
@@ -422,6 +427,17 @@ class BrowserReplaySession:
             route.fulfill(status=status, headers=headers, body=body)
         except Exception:
             route.abort()
+
+    def play_clicks(self, speed: float = 1.0):
+        """Play back this bundle's clicks.jsonl on the open page with a
+        visible cursor (recorded clicks -> selector/coordinate clicks)."""
+        clicks = self.bundle.jsonl("clicks.jsonl")
+        if not clicks:
+            self.click_results = []
+            return self.click_results
+        from recordweb.replay.click_player import ClickPlayer
+        self.click_results = ClickPlayer(self.page, clicks, speed=speed).play()
+        return self.click_results
 
     def wait_until_closed(self, stop_file=None):
         while self.page is not None and not self.page.is_closed():
