@@ -286,7 +286,8 @@ function renderExports() {
   const bar = $("#export-bar"); bar.innerHTML = "";
   const formats = [["curl", "cURL (ทุกตัว)"], ["python", "Python"], ["js", "JavaScript"],
     ["postman", "Postman"], ["openapi", "OpenAPI"], ["wiremock", "WireMock"],
-    ["har", "HAR"], ["zip", "Bundle .zip"], ["catalog", "Catalog JSON"]];
+    ["har", "HAR"], ["zip", "Bundle .zip"], ["catalog", "Catalog JSON"],
+    ["playwright", "Playwright test"], ["playwright-ts", "Playwright TS"]];
   for (const [fmt, label] of formats) {
     const a = document.createElement("a");
     a.className = "btn ghost"; a.href = exportHref(fmt); a.textContent = label; a.download = "";

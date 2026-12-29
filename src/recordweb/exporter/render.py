@@ -122,9 +122,16 @@ def _zip_dir(root: Path, arc_prefix: str) -> bytes:
     return buf.getvalue()
 
 
-def render_export(bundle, fmt: str, seq: int | None = None, redacted: bool = True):
+def render_export(bundle, fmt: str, seq: int | None = None, redacted: bool = True,
+                  llm: bool = False):
     """Return (bytes, media_type, filename)."""
     fmt = fmt.lower()
+    if fmt in ("playwright", "playwright-ts"):
+        from .playwright_test import build_playwright_test
+        lang = "python" if fmt == "playwright" else "ts"
+        text = build_playwright_test(bundle, lang=lang, llm=llm, redacted=redacted)
+        ext = "py" if lang == "python" else "spec.ts"
+        return text.encode(), "text/plain; charset=utf-8", f"recorded-flow.{ext}"
     if fmt == "catalog":
         return json.dumps(catalog_dict(bundle), ensure_ascii=False, indent=2).encode(), "application/json", "catalog.json"
     if fmt == "har":

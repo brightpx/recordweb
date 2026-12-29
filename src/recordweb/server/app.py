@@ -23,7 +23,8 @@ from recordweb.bundle.reader import read_bundle
 from recordweb.exporter.render import render_export
 
 _STATIC = Path(__file__).parent / "static"
-EXPORT_FORMATS = {"curl", "python", "js", "postman", "openapi", "wiremock", "har", "zip", "catalog"}
+EXPORT_FORMATS = {"curl", "python", "js", "postman", "openapi", "wiremock", "har", "zip", "catalog",
+                  "playwright", "playwright-ts"}
 
 
 class RecordStart(BaseModel):
@@ -366,12 +367,12 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
 
     @app.get("/api/bundles/{bundle_id}/export/{fmt}")
     def export(bundle_id: str, fmt: str, seq: int | None = Query(default=None),
-               redacted: bool = True):
+               redacted: bool = True, llm: bool = False):
         if fmt not in EXPORT_FORMATS:
             raise HTTPException(400, f"unknown format {fmt}")
         bundle = get_bundle(bundle_id)
         try:
-            data, media, filename = render_export(bundle, fmt, seq=seq, redacted=redacted)
+            data, media, filename = render_export(bundle, fmt, seq=seq, redacted=redacted, llm=llm)
         except KeyError as exc:
             raise HTTPException(404, str(exc))
         except ValueError as exc:

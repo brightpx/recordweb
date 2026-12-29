@@ -117,6 +117,8 @@ def main(argv=None) -> int:
     p.add_argument("bundle")
     p.add_argument("--format", required=True)
     p.add_argument("--seq", type=int)
+    p.add_argument("--llm", action="store_true",
+                   help="for --format playwright*: add LLM-suggested final assertions (needs RW_LLM_API_KEY)")
     p.add_argument("--out")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--redacted", action="store_true", default=True)
@@ -339,7 +341,7 @@ def main(argv=None) -> int:
         bundle = read_bundle(args.bundle)
         try:
             data, _media, _name = render_export(bundle, args.format, seq=args.seq,
-                                                redacted=not args.raw)
+                                                redacted=not args.raw, llm=args.llm)
         except (ValueError, KeyError) as exc:
             print(f"export failed: {exc}", file=sys.stderr)
             return 2
