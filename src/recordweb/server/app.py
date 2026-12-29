@@ -337,6 +337,9 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         if proc is not None and proc.poll() is None:
             raise HTTPException(409, "browser replay already running")
         start_url = body.url or bundle.manifest.get("start_url") or ""
+        if not start_url:
+            from recordweb.replay.browser_replay import default_start_url
+            start_url = default_start_url(bundle)
         stop = recordings / bundle_id / "REPLAY_STOP"
         if stop.exists():
             stop.unlink()
