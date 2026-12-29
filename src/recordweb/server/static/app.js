@@ -269,7 +269,7 @@ function renderReplay() {
   playBtn.onclick = async () => {
     setBusy(playBtn, true, "กำลังเล่นคลิก…");
     try {
-      const r = await (await apiFetch(`/api/bundles/${current}/replay-browser`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ play_clicks: true, live_images: true }) })).json();
+      const r = await (await apiFetch(`/api/bundles/${current}/replay-browser`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ play_clicks: true, live_images: true, live_assets: true }) })).json();
       if (!r.url) { toast("เล่นคลิกไม่สำเร็จ: " + JSON.stringify(r)); return; }
       browserReplayInfo = { bundle: current, url: r.url };
       renderReplay(); toast("กำลังเล่นคลิกตาม recording ที่ " + r.url);

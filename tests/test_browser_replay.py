@@ -346,6 +346,94 @@ def test_same_page_compares_path_and_query_only():
     assert _same_page("https://www.popmart.com/th/a", "https://www.popmart.com/th/b") is False
 
 
+def _asset_bundle(tmp_path, specs):
+    """Bundle with script entries; specs = [(seq, status, body), ...]."""
+    from recordweb.bundle.writer import BundleWriter as BW
+    w = BW(tmp_path / "asset.record", meta={})
+    url = "https://cdn.example.com/_next/static/chunks/main.js"
+    for seq, status, body in specs:
+        w.append_entry({"id": str(seq), "seq": seq, "startedDateTime": "t",
+                        "request": {"method": "GET", "url": url, "headers": []},
+                        "response": {"status": status,
+                                     "headers": [{"name": "Content-Type", "value": "application/javascript"}],
+                                     "content": {"mimeType": "application/javascript"}},
+                        "resourceType": "script"}, resp_body=body)
+    w.finalize()
+    from recordweb.bundle.reader import read_bundle
+    return read_bundle(tmp_path / "asset.record")
+
+
+def test_matcher_skips_empty_304_script_candidates(tmp_path):
+    """Recordings made with a warm browser cache store JS chunks as 304
+    with empty bodies (247/251 in a real POP MART bundle). Serving an
+    empty script silently breaks hydration, so the matcher must fall
+    through to a full-body candidate for the same URL."""
+    m = BundleMatcher(_asset_bundle(tmp_path, [(1, 304, b""), (2, 200, b"real-code")]))
+    hit = m.match("GET", "https://cdn.example.com/_next/static/chunks/main.js",
+                  {}, b"", resource_type="script")
+    assert hit is not None and hit["seq"] == 2
+
+
+def test_matcher_returns_none_when_only_empty_script_candidate(tmp_path):
+    """With only an empty 304 candidate, a script request must miss
+    (return None) so the live-assets fallback can fetch the real chunk;
+    fetch/xhr matching keeps the 304 candidate untouched."""
+    url = "https://cdn.example.com/_next/static/chunks/main.js"
+    m = BundleMatcher(_asset_bundle(tmp_path, [(1, 304, b"")]))
+    assert m.match("GET", url, {}, b"", resource_type="script") is None
+    m2 = BundleMatcher(m.bundle)
+    hit = m2.match("GET", url, {}, b"", resource_type="fetch")
+    assert hit is not None and hit["seq"] == 1
+
+
+def test_live_assets_fallback_continues_script_request(tmp_path):
+    """live_assets: unmatched/empty script+stylesheet requests continue
+    to the real CDN (public static assets missing from the bundle);
+    fetches still abort offline."""
+    from types import SimpleNamespace
+    bundle = _asset_bundle(tmp_path, [(1, 304, b"")])
+    calls = []
+
+    class FakeRoute:
+        def __init__(self, resource_type, url):
+            self.request = SimpleNamespace(method="GET", url=url, headers={},
+                                           post_data_buffer=None,
+                                           resource_type=resource_type)
+        def continue_(self): calls.append("continue")
+        def abort(self): calls.append("abort")
+        def fulfill(self, **kw): calls.append("fulfill")
+
+    url = "https://cdn.example.com/_next/static/chunks/main.js"
+    sess = BrowserReplaySession(bundle, headed=False, live_assets=True)
+    sess._handle_route(FakeRoute("script", url))
+    assert calls == ["continue"]
+
+    sess2 = BrowserReplaySession(bundle, headed=False, live_assets=False)
+    sess2._handle_route(FakeRoute("script", url))
+    assert calls == ["continue", "abort"]
+
+    sess._handle_route(FakeRoute("fetch", "https://api.example.com/rpc/nope"))
+    assert calls == ["continue", "abort", "abort"]
+
+
+def test_mitm_addon_strips_conditional_headers(tmp_path):
+    """The MITM recorder must strip conditional request headers so the
+    upstream returns full 200 bodies instead of 304s that would be
+    stored as empty blobs (the cache-gap that emptied loop3's JS)."""
+    from types import SimpleNamespace
+    from recordweb.recorder.mitm_addon import BundleAddon
+    addon = BundleAddon(tmp_path / "mitm.record")
+    headers = {"If-None-Match": '"abc"', "If-Modified-Since": "Wed, 01 Jan 2025",
+               "Cookie": "a=b"}
+    flow = SimpleNamespace(request=SimpleNamespace(
+        headers=headers, pretty_host="", path="/", url="https://example.com/x.js"))
+    addon.request(flow)
+    lowered = {k.lower() for k in headers}
+    assert "if-none-match" not in lowered
+    assert "if-modified-since" not in lowered
+    assert headers.get("Cookie") == "a=b"
+
+
 def test_browser_replay_clickable_fixture_flow(base_url, tmp_path):
     """Record the fixture with the real recorder, then open the recorded
     page in a fresh browser and click through login/seats/order — all

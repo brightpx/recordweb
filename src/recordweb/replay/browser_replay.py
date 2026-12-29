@@ -133,8 +133,11 @@ def _recorded_account_email(bundle: Bundle) -> str | None:
     return None
 
 
+_ASSET_RESOURCE_TYPES = {"script", "stylesheet", "image", "font"}
+
+
 class _Cand:
-    __slots__ = ("entry", "template", "host", "cookies", "query", "req_body", "is_html")
+    __slots__ = ("entry", "template", "host", "cookies", "query", "req_body", "is_html", "is_empty_asset")
 
     def __init__(self, bundle: Bundle, entry: dict):
         self.entry = entry
@@ -163,6 +166,10 @@ class _Cand:
         self.is_html = (("html" in mime or "html" in ct
                          or sniff.startswith(b"<!doctype") or sniff.startswith(b"<html"))
                         and (len(_resp_blob) > 0 or bool(sniff)))
+        # 304s recorded through a warm-cache browser proxy have no body:
+        # for static assets that means "content missing", not a real
+        # empty file, so such candidates must never be served as assets.
+        self.is_empty_asset = (resp.get("status") or 200) == 304 or len(_resp_blob) == 0
 
 
 class BundleMatcher:
@@ -239,6 +246,11 @@ class BundleMatcher:
                              and (c.entry.get("request") or {}).get("method", "").upper() == method.upper()]
                 if shell:
                     cands = shell
+        if resource_type in _ASSET_RESOURCE_TYPES:
+            # Never serve an empty-bodied asset (304 cache-gap): it loads
+            # "successfully" but executes/renders nothing, silently
+            # breaking hydration. Miss instead so live fallbacks apply.
+            cands = [c for c in cands if not c.is_empty_asset]
         if not cands:
             self.missed += 1
             self.unmatched.add(urlsplit(url)._replace(query="").geturl())
@@ -327,10 +339,12 @@ class BrowserReplaySession:
 
     def __init__(self, bundle_root, start_url: str | None = None, headed: bool = True,
                  localhost_port: int | None = 8766, seed_account: bool = True,
-                 intercept: bool = True, live_images: bool = False):
+                 intercept: bool = True, live_images: bool = False,
+                 live_assets: bool = False):
         self.seed_account = seed_account
         self.intercept = intercept
         self.live_images = live_images
+        self.live_assets = live_assets
         self.click_results = []
         self.bundle = bundle_root if isinstance(bundle_root, Bundle) else read_bundle(bundle_root)
         self.matcher = BundleMatcher(self.bundle)
@@ -416,7 +430,9 @@ class BrowserReplaySession:
                                     req.post_data_buffer or b"",
                                     resource_type=req.resource_type)
         if entry is None:
-            if self.live_images and getattr(req, "resource_type", "") == "image":
+            rtype = getattr(req, "resource_type", "")
+            if (self.live_images and rtype == "image") or \
+                    (self.live_assets and rtype in ("script", "stylesheet")):
                 route.continue_()  # public CDN asset missing from recording (cache gap)
             else:
                 route.abort()

@@ -212,6 +212,17 @@ class BundleAddon:
         return True
 
     def request(self, flow):
+        # Force full 200 responses so the bundle stores complete bodies:
+        # conditional headers make upstreams answer 304 to a warm-cache
+        # browser, which would be recorded as empty blobs (JS/CSS/images
+        # missing -> replay pages that never hydrate).
+        try:
+            hdrs = flow.request.headers
+            for _k in list(hdrs.keys()):
+                if str(_k).lower() in ("if-none-match", "if-modified-since", "if-range"):
+                    del hdrs[_k]
+        except Exception:
+            pass
         if self.click_mode:
             try:
                 self.handle_click_beacon(flow)

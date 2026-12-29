@@ -54,6 +54,8 @@ def main(argv=None) -> int:
                    help="play clicks on the REAL website instead of the offline bundle replay")
     p.add_argument("--live-images", action="store_true",
                    help="fall back to the real network only for images missing from the bundle")
+    p.add_argument("--live-assets", action="store_true",
+                   help="fall back to the real CDN only for JS/CSS missing or empty (304) in the bundle")
 
     p = sub.add_parser("loadtest", help="replay recorded clicks with many virtual users (offline by default)")
     p.add_argument("--bundle", required=True)
@@ -143,7 +145,8 @@ def main(argv=None) -> int:
                                   headed=not args.headless,
                                   localhost_port=None if (args.origin or args.live) else args.port,
                                   intercept=not args.live,
-                                  live_images=args.live_images) as session:
+                                  live_images=args.live_images,
+                                  live_assets=args.live_assets) as session:
             print(f"Browser replay เปิดที่ {session.start_url}")
             if args.live:
                 print("โหมด LIVE: เล่นคลิกบนเว็บจริง (request ออกเน็ตจริง)")

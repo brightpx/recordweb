@@ -146,7 +146,7 @@ def test_replay_browser_start_stop_and_status(tmp_path, monkeypatch):
         pid = 888
         def poll(self): return None
         def wait(self, timeout=None): return 0
-    def fake_spawn(recordings_dir, bundle_id, url, play_clicks=False, speed=1.0, live_images=False):
+    def fake_spawn(recordings_dir, bundle_id, url, play_clicks=False, speed=1.0, live_images=False, live_assets=False):
         seen["call"] = (bundle_id, url)
         return FakeProc()
 

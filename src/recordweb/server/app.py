@@ -45,6 +45,7 @@ class ReplayBrowserStart(BaseModel):
     play_clicks: bool = False
     speed: float = 1.0
     live_images: bool = False
+    live_assets: bool = False
 
 
 def _spawn_recorder(recordings_dir: Path, bundle_id: str, url: str, cdp: bool = False,
@@ -77,7 +78,7 @@ def _spawn_mitm_chrome(recordings_dir: Path, bundle_id: str, url: str, click_mod
 
 def _spawn_browser_replay(recordings_dir: Path, bundle_id: str, url: str,
                           play_clicks: bool = False, speed: float = 1.0,
-                          live_images: bool = False):
+                          live_images: bool = False, live_assets: bool = False):
     """Open a headed Chromium replaying the recorded site (HTML, clickable)."""
     bundle = recordings_dir / bundle_id
     cmd = [sys.executable, "-m", "recordweb", "replay-browser",
@@ -88,6 +89,8 @@ def _spawn_browser_replay(recordings_dir: Path, bundle_id: str, url: str,
         cmd += ["--play-clicks", "--speed", str(speed)]
     if live_images:
         cmd.append("--live-images")
+    if live_assets:
+        cmd.append("--live-assets")
     return subprocess.Popen(cmd)
 
 
@@ -365,7 +368,8 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         if stop.exists():
             stop.unlink()
         proc = _spawn_browser_replay(recordings, bundle_id, start_url,
-                                     body.play_clicks, body.speed, body.live_images)
+                                     body.play_clicks, body.speed, body.live_images,
+                                     body.live_assets)
         parsed = urlsplit(start_url)
         path = parsed.path or "/"
         query = f"?{parsed.query}" if parsed.query else ""
