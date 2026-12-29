@@ -40,6 +40,21 @@ function toast(msg) {
   clearTimeout(t._h); t._h = setTimeout(() => { t.hidden = true; }, 3200);
 }
 
+// ── header tabs: บันทึก session / สแกนเว็บ / AI Agent ──────────────────
+function activateTab(name) {
+  document.querySelectorAll(".tab-btn").forEach(b =>
+    b.classList.toggle("active", b.dataset.tab === name));
+  document.querySelectorAll("[data-tab-panel]").forEach(p => {
+    p.hidden = p.dataset.tabPanel !== name;
+  });
+  try { localStorage.setItem("rw-active-tab", name); } catch (_) {}
+}
+document.querySelectorAll(".tab-btn").forEach(b =>
+  b.addEventListener("click", () => activateTab(b.dataset.tab)));
+let savedTab = "record";
+try { savedTab = localStorage.getItem("rw-active-tab") || "record"; } catch (_) {}
+activateTab(["record", "scan", "agent"].includes(savedTab) ? savedTab : "record");
+
 function classifyEntry(e) {
   const rt = (e.resourceType || "").toLowerCase();
   const mime = (((e.response || {}).content || {}).mimeType || "").toLowerCase();

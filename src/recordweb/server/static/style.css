@@ -53,6 +53,11 @@ h2{font-size:1rem;margin:0 0 .6rem} h3{font-size:.9rem;margin:0 0 .5rem;color:va
 .row{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}
 .row.small{font-size:.85rem}
 .scan-nums .input{width:5rem;margin-left:.3rem}
+.tabs{display:flex;gap:.4rem;align-items:center;flex-wrap:wrap}
+.tab-btn{padding:.4rem .85rem;border-radius:999px;border:1px solid var(--border);background:transparent;color:var(--muted);cursor:pointer;font-size:.86rem;transition:all .15s}
+.tab-btn:hover{color:var(--accent2);border-color:var(--accent)}
+.tab-btn.active{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+.tab-panel{animation:fadeUp .25s cubic-bezier(.2,.7,.3,1) both}
 textarea.input{font-family:inherit;resize:vertical}
 #agent-log{max-height:190px;overflow:auto;font-size:.72rem;line-height:1.45;background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:.5rem .6rem;white-space:pre-wrap;word-break:break-word}
 .btn{background:var(--panel2);color:var(--text);border:1px solid var(--border2);border-radius:8px;

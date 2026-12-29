@@ -12,13 +12,18 @@
   <div class="brand"><span class="logo">◉</span> RecordWeb
     <small>บันทึกเว็บครั้งเดียวจบ · แกะ API · replay offline</small>
   </div>
+  <nav id="main-tabs" class="tabs" role="tablist" aria-label="เครื่องมือหลัก">
+    <button class="tab-btn active" data-tab="record" role="tab">บันทึก session ใหม่</button>
+    <button class="tab-btn" data-tab="scan" role="tab">สแกนเว็บอัตโนมัติ</button>
+    <button class="tab-btn" data-tab="agent" role="tab">AI Agent (browser-use)</button>
+  </nav>
   <div id="status-pill" class="status-pill idle"><span class="dot"></span><span id="status-text">พร้อมบันทึก</span></div>
 </header>
 
 <main class="layout">
   <!-- ── Sidebar ─────────────────────────────── -->
   <aside class="sidebar">
-    <section id="record-panel" class="panel">
+    <section id="record-panel" class="panel tab-panel" data-tab-panel="record">
       <h2>บันทึก session ใหม่</h2>
       <label class="field-label" for="url">URL เริ่มต้น</label>
       <input id="url" class="input" placeholder="https://เว็บจองบัตร…">
@@ -40,7 +45,7 @@
       <p class="hint">โหมดอัตโนมัติบางเว็บจะบล็อก — ถ้าเจอให้ลองโหมด MITM หรือ CDP</p>
     </section>
 
-    <section id="scan-panel" class="panel">
+    <section id="scan-panel" class="panel tab-panel" data-tab-panel="scan" hidden>
       <h2>สแกนเว็บอัตโนมัติ</h2>
       <label class="field-label" for="scan-url">URL เริ่มต้น</label>
       <input id="scan-url" class="input" placeholder="https://เว็บที่ต้องการสแกน…">
@@ -58,7 +63,7 @@
       <p class="hint" id="scan-status">สแกนทีละหน้าเป็นไฟล์แยกใน Recordings — กดเล่นซ้ำทีละหน้าได้เลย</p>
     </section>
 
-    <section id="agent-panel" class="panel">
+    <section id="agent-panel" class="panel tab-panel" data-tab-panel="agent" hidden>
       <h2>AI Agent (browser-use)</h2>
       <label class="field-label" for="agent-url">URL เริ่มต้น (ไม่บังคับ)</label>
       <input id="agent-url" class="input" placeholder="https://เว็บที่ให้ agent ทำงาน…">
