@@ -5,6 +5,7 @@ let replayInfo = null; // {bundle, url, port} synced from server status
 let browserReplayInfo = null; // {bundle, url} HTML web replay, synced from server status
 let recordingRunning = false; // synced from server status; drives resume/stop button
 let scanWasRunning = false; // for scan-finished transition (reload bundle list)
+let agentWasRunning = false, lastAgentLog = "";
 
 // ── global progress + busy helpers ───────────────────────────────────
 let pendingOps = 0;
@@ -522,6 +523,33 @@ async function pollStatus() {
       if (!s.scan_running && scanWasRunning) loadBundles();
       scanWasRunning = !!s.scan_running;
     }
+    // Sync AI agent panel (browser-use run state + live log tail).
+    const agentStartBtn = $("#agent-start"), agentStopBtn = $("#agent-stop"),
+          agentStatus = $("#agent-status"), agentLogEl = $("#agent-log");
+    if (agentStartBtn && agentStopBtn) {
+      const agentBusy = agentStartBtn.classList.contains("busy") || agentStopBtn.classList.contains("busy");
+      if (!agentBusy) {
+        agentStartBtn.disabled = !!s.agent_running;
+        agentStopBtn.disabled = !s.agent_running;
+      }
+      if (agentStatus) {
+        if (s.agent_running) {
+          agentStatus.textContent = `กำลังทำงาน: ${(s.agent_task || "").slice(0, 60)}`;
+        } else if (s.agent_result) {
+          agentStatus.textContent = s.agent_result.error
+            ? `งานล่าสุดไม่สำเร็จ: ${String(s.agent_result.error).slice(0, 120)}`
+            : `งานล่าสุดเสร็จ: ${String(s.agent_result.final_result || "ไม่มีข้อความสรุป").slice(0, 120)}`;
+        }
+      }
+      const tail = s.agent_log_tail || "";
+      if (agentLogEl && tail && tail !== lastAgentLog) {
+        agentLogEl.hidden = false;
+        agentLogEl.textContent = tail;
+        agentLogEl.scrollTop = agentLogEl.scrollHeight;
+        lastAgentLog = tail;
+      }
+      agentWasRunning = !!s.agent_running;
+    }
     if (s.running) {
       pill.classList.add("running"); pill.classList.remove("idle");
       txt.textContent = `กำลังบันทึก ${s.id || ""}`;
@@ -631,6 +659,33 @@ $("#scan-stop").onclick = async () => {
     await apiFetch("/api/record/scan/stop", { method: "POST" });
     toast("หยุดสแกนแล้ว");
   } finally { setBusy(btn, false); pollStatus(); loadBundles(); }
+};
+$("#agent-start").onclick = async () => {
+  const task = $("#agent-task").value.trim();
+  if (!task) { toast("พิมพ์งานที่ให้ agent ทำก่อน"); return; }
+  const btn = $("#agent-start");
+  setBusy(btn, true, "กำลังเริ่ม…");
+  try {
+    const r = await apiFetch("/api/agent/run", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url: $("#agent-url").value.trim(), task,
+        max_steps: parseInt($("#agent-max-steps").value || "50", 10),
+        headed: $("#agent-headed").checked,
+      }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { toast("เริ่ม agent ไม่สำเร็จ: " + JSON.stringify(d)); return; }
+    toast("Agent กำลังทำงาน — ดูความคืบหน้าในกล่องด้านล่าง");
+  } finally { setBusy(btn, false); pollStatus(); }
+};
+$("#agent-stop").onclick = async () => {
+  const btn = $("#agent-stop");
+  setBusy(btn, true, "กำลังหยุด…");
+  try {
+    await apiFetch("/api/agent/stop", { method: "POST" });
+    toast("หยุด agent แล้ว");
+  } finally { setBusy(btn, false); pollStatus(); }
 };
 $("#refresh").onclick = loadBundles;
 $("#import-file").addEventListener("change", async (e) => {

@@ -18,6 +18,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 mitm = ["mitmproxy>=11"]
+agent = ["browser-use>=0.5"]
 
 [project.scripts]
 recordweb = "recordweb.cli:main"

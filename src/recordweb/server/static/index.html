@@ -58,6 +58,26 @@
       <p class="hint" id="scan-status">สแกนทีละหน้าเป็นไฟล์แยกใน Recordings — กดเล่นซ้ำทีละหน้าได้เลย</p>
     </section>
 
+    <section id="agent-panel" class="panel">
+      <h2>AI Agent (browser-use)</h2>
+      <label class="field-label" for="agent-url">URL เริ่มต้น (ไม่บังคับ)</label>
+      <input id="agent-url" class="input" placeholder="https://เว็บที่ให้ agent ทำงาน…">
+      <label class="field-label" for="agent-task">งานที่ให้ทำ</label>
+      <textarea id="agent-task" class="input" rows="3" placeholder="เช่น ค้นหาหนังสือเรื่อง Dune แล้วสรุปราคาแบบถูกสุดให้หน่อย"></textarea>
+      <div class="row small scan-nums">
+        <label>ขั้นสูงสุด <input id="agent-max-steps" class="input" type="number" min="1" max="200" value="50"></label>
+        <label class="check" title="เปิดหน้าต่างเบราว์เซอร์ให้เห็นขณะ agent ทำงาน">
+          <input type="checkbox" id="agent-headed" checked> แสดงเบราว์เซอร์
+        </label>
+      </div>
+      <div class="row">
+        <button id="agent-start" class="btn primary">▶ เริ่มงาน</button>
+        <button id="agent-stop" class="btn danger" disabled>■ หยุด</button>
+      </div>
+      <p class="hint" id="agent-status">ต้องตั้งค่า API key ของ LLM ในสภาพแวดล้อมเซิร์ฟเวอร์ก่อน (RW_LLM_API_KEY)</p>
+      <pre id="agent-log" hidden></pre>
+    </section>
+
     <section class="panel grow">
       <div class="panel-head">
         <h2>Recordings</h2>

@@ -49,6 +49,13 @@ class ScanStart(BaseModel):
     headed: bool = False
 
 
+class AgentStart(BaseModel):
+    url: str = ""
+    task: str = ""
+    max_steps: int = 50
+    headed: bool = True
+
+
 class ReplayBrowserStart(BaseModel):
     url: str = ""
     play_clicks: bool = False
@@ -117,6 +124,24 @@ def _spawn_scan(recordings_dir: Path, prefix: str, url: str,
     if headed:
         cmd.append("--headed")
     log = open(recordings_dir / f"{prefix}scan.log", "ab")
+    try:
+        return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+    finally:
+        log.close()
+
+
+def _spawn_agent(recordings_dir: Path, run_id: str, url: str, task: str,
+                 max_steps: int, headed: bool = True):
+    """Run one browser-use agent task as a subprocess (runner CLI)."""
+    runs_dir = recordings_dir / "agent-runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    out_path = runs_dir / f"{run_id}.json"
+    cmd = [sys.executable, "-m", "recordweb.agent.runner", "--url", url,
+           "--task", task, "--out", str(out_path),
+           "--max-steps", str(max_steps)]
+    if not headed:
+        cmd.append("--headless")
+    log = open(runs_dir / f"{run_id}.log", "ab")
     try:
         return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
     finally:
@@ -387,6 +412,32 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
             return None
         return proc
 
+    def _agent_proc():
+        proc = state.get("agent_proc")
+        if proc is not None and proc.poll() is not None:
+            state["agent_proc"] = None  # finished on its own
+            return None
+        return proc
+
+    def _agent_log_tail(max_lines: int = 25) -> str:
+        lp = state.get("agent_log")
+        if not lp:
+            return ""
+        try:
+            lines = Path(lp).read_text(encoding="utf-8", errors="replace").splitlines()
+            return "\n".join(lines[-max_lines:])
+        except Exception:
+            return ""
+
+    def _agent_result():
+        op = state.get("agent_out")
+        if not op:
+            return None
+        try:
+            return json.loads(Path(op).read_text(encoding="utf-8"))
+        except Exception:
+            return None
+
     def _scan_pages_done() -> int:
         mp = state.get("scan_manifest")
         if not mp:
@@ -406,6 +457,8 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
             raise HTTPException(409, "a recording is already running")
         if _scan_proc() is not None:
             raise HTTPException(409, "a scan is already running")
+        if _agent_proc() is not None:
+            raise HTTPException(409, "an AI agent run is already running")
         bundle_id = "sess-" + datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6] + ".record"
         if mode == "mitm":
             # New bundle via mitmproxy + normal Chrome (mitm-chrome creates
@@ -446,8 +499,9 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise HTTPException(400, "scan requires an http(s) URL")
         rec = state.get("recorder")
-        if (rec is not None and rec.poll() is None) or _scan_proc() is not None:
-            raise HTTPException(409, "a recording or scan is already running")
+        if (rec is not None and rec.poll() is None) or _scan_proc() is not None \
+                or _agent_proc() is not None:
+            raise HTTPException(409, "a recording, scan or agent run is already running")
         prefix = (f"scan-{reg_domain(parsed.hostname)}-"
                   f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-")
         max_pages = min(max(int(body.max_pages or 20), 1), 200)
@@ -478,6 +532,52 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         state["scan_proc"] = None
         return {"stopped": True, "prefix": state.get("scan_prefix")}
 
+    @app.post("/api/agent/run")
+    def agent_run(body: AgentStart):
+        task = (body.task or "").strip()
+        if not task:
+            raise HTTPException(400, "task is required")
+        url = (body.url or "").strip()
+        if url:
+            parsed = urlsplit(url)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                raise HTTPException(400, "url must be http(s)")
+        rec = state.get("recorder")
+        if (rec is not None and rec.poll() is None) or _scan_proc() is not None \
+                or _agent_proc() is not None:
+            raise HTTPException(409, "a recording, scan or agent run is already running")
+        run_id = ("run-" + datetime.now().strftime("%Y%m%d-%H%M%S")
+                  + "-" + uuid.uuid4().hex[:6])
+        max_steps = min(max(int(body.max_steps or 50), 1), 200)
+        proc = _spawn_agent(recordings, run_id, url, task, max_steps, body.headed)
+        runs_dir = recordings / "agent-runs"
+        state["agent_proc"] = proc
+        state["agent_id"] = run_id
+        state["agent_url"] = url
+        state["agent_task"] = task
+        state["agent_out"] = str(runs_dir / f"{run_id}.json")
+        state["agent_log"] = str(runs_dir / f"{run_id}.log")
+        return {"id": run_id, "pid": getattr(proc, "pid", None), "url": url}
+
+    @app.post("/api/agent/stop")
+    def agent_stop():
+        proc = _agent_proc()
+        if proc is None:
+            return {"stopped": False}
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        state["agent_proc"] = None
+        return {"stopped": True, "id": state.get("agent_id")}
+
     @app.post("/api/record/resume")
     def record_resume(body: RecordResume):
         """Continue recording into an existing bundle (seq numbering resumes
@@ -490,6 +590,8 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
             raise HTTPException(409, "a recording is already running")
         if _scan_proc() is not None:
             raise HTTPException(409, "a scan is already running")
+        if _agent_proc() is not None:
+            raise HTTPException(409, "an AI agent run is already running")
         url = body.url or _last_page_url(bundle) or bundle_start_url(bundle)
         stop = recordings / body.id / "STOP"
         if stop.exists():
@@ -528,6 +630,11 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
                 "scan_running": scan_proc_live, "scan_url": state.get("scan_url"),
                 "scan_prefix": state.get("scan_prefix"),
                 "scan_pages": _scan_pages_done(),
+                "agent_running": _agent_proc() is not None,
+                "agent_id": state.get("agent_id"), "agent_url": state.get("agent_url"),
+                "agent_task": (state.get("agent_task") or "")[:120],
+                "agent_log_tail": _agent_log_tail(),
+                "agent_result": _agent_result(),
                 "replay_port": replay["port"] if replay_running else None,
                 "replay_bundle": state.get("replay_bundle") if replay_running else None,
                 "browser_replay_running": browser_running,
