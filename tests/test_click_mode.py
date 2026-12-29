@@ -52,6 +52,37 @@ def test_mitm_inject_helper_adds_collector_once():
     assert again == out  # idempotent
 
 
+def test_mitm_injection_strips_csp_but_keeps_stored_body(tmp_path):
+    """Sites like POP MART send a CSP that blocks injected inline scripts.
+    In click mode the addon must strip CSP from the live response (only for
+    the browser being recorded) while the stored entry keeps the original
+    response untouched."""
+    from recordweb.bundle.reader import read_bundle
+    from recordweb.recorder.mitm_addon import BundleAddon
+
+    class Req:
+        method = "GET"; url = "https://www.popmart.com/th"; content = b""
+        headers = {"Accept": "text/html"}; timestamp_start = 1700000000.0
+    class Resp:
+        status_code = 200; reason = "OK"
+        content = b"<html><head></head><body>hi</body></html>"
+        headers = {"content-type": "text/html; charset=utf-8",
+                   "content-security-policy": "default-src 'self'",
+                   "content-length": "46"}
+    class Flow:
+        request = Req(); response = Resp()
+
+    addon = BundleAddon(tmp_path / "csp.record")
+    addon.click_mode = True
+    flow = Flow()
+    addon.response(flow)
+    assert b"__rwInstalled" in flow.response.content
+    assert "content-security-policy" not in flow.response.headers
+    addon.done()
+    stored = read_bundle(tmp_path / "csp.record").entries()[0]
+    assert b"__rwInstalled" not in (read_bundle(tmp_path / "csp.record").blob_for(stored, "response") or b"")
+
+
 def test_mitm_click_beacon_writes_clicks(tmp_path):
     from recordweb.recorder.mitm_addon import BundleAddon
     addon = BundleAddon(tmp_path / "mitm-clicks.record")

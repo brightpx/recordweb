@@ -180,6 +180,16 @@ class BundleAddon:
                                 flow.response.headers["content-length"] = str(len(injected))
                         except Exception:
                             pass
+                        # Many sites (e.g. POP MART) send CSP that blocks
+                        # inline injected scripts and the beacon fetch.
+                        # Strip it for this recorded browser only.
+                        for _h in ("content-security-policy",
+                                   "content-security-policy-report-only"):
+                            try:
+                                if _h in flow.response.headers:
+                                    del flow.response.headers[_h]
+                            except Exception:
+                                pass
         except Exception as exc:  # never break the proxied user flow
             self.writer.append_jsonl("errors.jsonl", {"error": str(exc)})
 
