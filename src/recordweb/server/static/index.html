@@ -23,6 +23,22 @@
 <main class="layout">
   <!-- ── Sidebar ─────────────────────────────── -->
   <aside class="sidebar">
+
+    <section class="panel grow">
+      <div class="panel-head">
+        <h2>Recordings</h2>
+        <div class="row small">
+          <button id="refresh" class="btn ghost" title="โหลดรายรายการใหม่">⟳</button>
+          <label class="btn ghost import-btn" for="import-file">นำเข้า .zip</label>
+          <input type="file" id="import-file" accept=".zip" hidden>
+        </div>
+      </div>
+      <ul id="bundle-list" class="bundle-list"></ul>
+    </section>
+  </aside>
+
+  <!-- ── Main ────────────────────────────────── -->
+  <section class="main">
     <section id="record-panel" class="panel tab-panel" data-tab-panel="record">
       <h2>บันทึก session ใหม่</h2>
       <div class="howto"><b>วิธีใช้</b>
@@ -104,25 +120,10 @@
       <pre id="agent-log" hidden></pre>
     </section>
 
-    <section class="panel grow">
-      <div class="panel-head">
-        <h2>Recordings</h2>
-        <div class="row small">
-          <button id="refresh" class="btn ghost" title="โหลดรายรายการใหม่">⟳</button>
-          <label class="btn ghost import-btn" for="import-file">นำเข้า .zip</label>
-          <input type="file" id="import-file" accept=".zip" hidden>
-        </div>
-      </div>
-      <ul id="bundle-list" class="bundle-list"></ul>
-    </section>
-  </aside>
-
-  <!-- ── Main ────────────────────────────────── -->
-  <section class="main">
     <div id="empty-state" class="empty panel">
       <div class="empty-icon">◉</div>
       <h2>ยังไม่มี session ที่เลือก</h2>
-      <p>บันทึก session ใหม่จากแถบซ้าย หรือเลือก recording จากรายการเพื่อแกะ API และเล่นซ้ำแบบ offline</p>
+      <p>บันทึก session ใหม่จากแท็บด้านบน หรือเลือก recording จากรายการเพื่อแกะ API และเล่นซ้ำแบบ offline</p>
     </div>
 
     <div id="detail" hidden>

@@ -42,7 +42,6 @@ function toast(msg) {
 
 // ── header tabs: บันทึก session / สแกนเว็บ / AI Agent ──────────────────
 function activateTab(name) {
-  document.body.classList.toggle("agent-wide", name === "agent");
   document.querySelectorAll(".tab-btn").forEach(b =>
     b.classList.toggle("active", b.dataset.tab === name));
   document.querySelectorAll("[data-tab-panel]").forEach(p => {
