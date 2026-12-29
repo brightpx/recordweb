@@ -21,6 +21,8 @@ def test_midnight_theme_and_layout(tmp_path):
     assert "@keyframes fadeUp" in css and "@keyframes progress-slide" in css
     assert "#progress-bar" in css and ".btn.busy" in css
     assert "prefers-reduced-motion" in css
+    # skeleton loading placeholders (shimmer) for first-open / bundle switch
+    assert ".skeleton" in css and "@keyframes shimmer" in css
 
 
 def test_app_js_has_structured_inspector_and_actions(tmp_path):
@@ -41,4 +43,8 @@ def test_app_js_has_structured_inspector_and_actions(tmp_path):
     assert "replay_port" in js and "replay_running" in js
     # global progress + busy-button handling wired through apiFetch/setBusy
     assert "apiFetch" in js and "setBusy" in js and "progressBump" in js
+    # skeleton placeholders shown while bundles/detail are loading
+    assert "renderSkeletons" in js and "skeleton" in js
+    # bundle detail fetches run in parallel, not sequentially
+    assert "Promise.all" in js
     assert "alert(" not in js  # toasts instead of modal alerts

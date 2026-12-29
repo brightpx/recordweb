@@ -100,13 +100,14 @@ def create_app(recordings_dir) -> FastAPI:
             raise HTTPException(404, "bundle not found")
         return read_bundle(root)
 
-    def entry_view(bundle, entry, redacted=True):
+    def entry_view(bundle, entry, redacted=True, include_bodies=True):
         view = redact_entry(entry) if redacted else copy.deepcopy(entry)
-        for which, key in (("request", "request_body"), ("response", "response_body")):
-            raw = bundle.body_text(entry, which)
-            node = ((view.get("request") or {}).get("postData") if which == "request"
-                    else (view.get("response") or {}).get("content")) or {}
-            view[key] = redact_text(raw, node.get("mimeType", "")) if (raw and redacted) else raw
+        if include_bodies:
+            for which, key in (("request", "request_body"), ("response", "response_body")):
+                raw = bundle.body_text(entry, which)
+                node = ((view.get("request") or {}).get("postData") if which == "request"
+                        else (view.get("response") or {}).get("content")) or {}
+                view[key] = redact_text(raw, node.get("mimeType", "")) if (raw and redacted) else raw
         return view
 
     @app.get("/", response_class=PlainTextResponse)
@@ -142,9 +143,12 @@ def create_app(recordings_dir) -> FastAPI:
 
     @app.get("/api/bundles/{bundle_id}/entries")
     def list_entries(bundle_id: str, kind: str | None = None, q: str | None = None,
-                     redacted: bool = True):
+                     redacted: bool = True, with_bodies: bool = False):
         bundle = get_bundle(bundle_id)
-        views = [entry_view(bundle, e, redacted) for e in bundle.entries()]
+        # List view: metadata only by default (full bodies made this
+        # endpoint >100MB / tens of seconds on large bundles).
+        views = [entry_view(bundle, e, redacted, include_bodies=with_bodies)
+                 for e in bundle.entries()]
         if kind:
             from recordweb.analyzer.catalog import classify
             views = [v for v in views if classify(v) == kind]

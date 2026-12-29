@@ -18,8 +18,12 @@ def _request_text(entry: dict, bundle) -> str:
     req = entry.get("request") or {}
     parts = [req.get("url", "")]
     parts += [h.get("value", "") for h in (req.get("headers") or [])]
-    body = bundle.body_text(entry, "request")
-    parts.append(body or "")
+    body = bundle.blob_for(entry, "request")
+    if body is not None and len(body) <= 65536:
+        parts.append(body.decode("utf-8", "replace"))
+    else:
+        text = ((req.get("postData") or {}).get("text")) or ""
+        parts.append(text[:65536])
     return "\n".join(str(p) for p in parts)
 
 
@@ -49,12 +53,19 @@ def find_variables(bundle) -> list[dict]:
     texts = {e.get("seq"): _request_text(e, bundle) for e in entries}
     found: dict[tuple, dict] = {}
     for idx, entry in enumerate(entries):
-        # Sources: JSON body scalars + Set-Cookie/Location response headers
+        # Sources: JSON body scalars + Set-Cookie/Location response headers.
+        # Only small JSON-looking bodies are parsed — decoding/parsing every
+        # HTML/image/font body made catalog generation take tens of seconds
+        # on large bundles.
         sources: list[tuple] = []
-        raw = bundle.body_text(entry, "response")
-        if raw:
+        raw_bytes = bundle.blob_for(entry, "response")
+        if raw_bytes is None:
+            text = (((entry.get("response") or {}).get("content") or {}).get("text")) or ""
+            raw_bytes = text.encode() if text else b""
+        if raw_bytes and len(raw_bytes) <= 512000 \
+                and raw_bytes.lstrip()[:1] in (b"{", b"["):
             try:
-                sources += list(_scalars(json.loads(raw)))
+                sources += list(_scalars(json.loads(raw_bytes.decode("utf-8", "replace"))))
             except Exception:
                 pass
         for h in ((entry.get("response") or {}).get("headers") or []):

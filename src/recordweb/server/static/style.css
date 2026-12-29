@@ -162,6 +162,17 @@ tbody tr[data-seq]{transition:background .15s}
   border:2px solid currentColor;border-top-color:transparent;border-radius:50%;animation:spin .7s linear infinite}
 select.input:disabled,input.input:disabled{opacity:.55;cursor:wait}
 
+/* ── skeleton loading placeholders ── */
+.skeleton{position:relative;overflow:hidden;background:var(--panel2);border-radius:8px}
+.skeleton::after{content:"";position:absolute;inset:0;
+  background:linear-gradient(100deg,transparent 20%,rgba(148,184,255,.16) 50%,transparent 80%);
+  animation:shimmer 1.4s ease-in-out infinite}
+@keyframes shimmer{from{transform:translateX(-100%)}to{transform:translateX(100%)}}
+.skeleton-line{height:14px;margin:.45rem 0}
+.skeleton-card{height:52px}
+.skeleton-row{height:20px;margin:.35rem 0}
+.skeleton-bundle{height:62px;margin-bottom:.5rem}
+
 @media (prefers-reduced-motion: reduce){
   *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
 }

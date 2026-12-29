@@ -62,13 +62,33 @@ const prettyBody = (text) => {
   try { return JSON.stringify(JSON.parse(text), null, 2); } catch (_) { return text; }
 };
 
+// ── skeleton loading states ──────────────────────────────────────────
+function renderSkeletons() {
+  $("#stats-cards").innerHTML = Array.from({ length: 4 }, () =>
+    '<div class="stat"><div class="skeleton skeleton-card"></div></div>').join("");
+  $("#catalog-panel").innerHTML = Array.from({ length: 4 }, () =>
+    '<div class="skeleton skeleton-line"></div>').join("");
+  $("#variables-panel").innerHTML = Array.from({ length: 2 }, () =>
+    '<div class="skeleton skeleton-line"></div>').join("");
+  $("#export-bar").innerHTML = '<div class="skeleton skeleton-line" style="width:60%"></div>';
+  $("#replay-area").innerHTML = '<div class="skeleton skeleton-line" style="width:45%"></div>';
+  $("#entries").innerHTML = Array.from({ length: 6 }, () =>
+    '<tr><td colspan="5"><div class="skeleton skeleton-row"></div></td></tr>').join("");
+  $("#inspector").innerHTML =
+    '<div class="skeleton skeleton-card"></div><p class="muted" style="margin-top:.6rem">กำลังโหลดข้อมูล…</p>';
+}
+
 // ── bundles ──────────────────────────────────────────────────────────
 async function loadBundles() {
   const btn = $("#refresh");
+  const ul = $("#bundle-list");
+  if (!ul.children.length) {
+    ul.innerHTML = Array.from({ length: 3 }, () => '<li class="skeleton skeleton-bundle"></li>').join("");
+  }
   setBusy(btn, true);
   try {
     const list = await (await apiFetch("/api/bundles")).json();
-    const ul = $("#bundle-list"); ul.innerHTML = "";
+    ul.innerHTML = "";
     if (!list.length) {
       ul.innerHTML = '<li class="muted">ยังไม่มี recording — กด “เริ่มบันทึก” เพื่อสร้างอันแรก</li>';
       return;
@@ -94,11 +114,18 @@ async function openBundle(id) {
   $("#detail-title").textContent = id;
   document.querySelectorAll(".bundle-item").forEach(el =>
     el.classList.toggle("active", el.querySelector(".bid")?.textContent === id));
-  const detail = await (await apiFetch(`/api/bundles/${id}`)).json().catch(() => ({}));
+  renderSkeletons();
+  // Fetch detail/catalog/entries in parallel instead of waiting in sequence
+  const [detail, catalog, entries] = await Promise.all([
+    apiFetch(`/api/bundles/${id}`).then(r => r.json()).catch(() => ({})),
+    apiFetch(`/api/bundles/${id}/catalog`).then(r => r.json()),
+    apiFetch(`/api/bundles/${id}/entries?redacted=${redacted()}`).then(r => r.json()),
+  ]);
   const m = detail.manifest || {};
   $("#detail-meta").textContent = [m.start_url, m.created_at && new Date(m.created_at).toLocaleString("th-TH")].filter(Boolean).join(" · ");
-  catalogData = await (await apiFetch(`/api/bundles/${id}/catalog`)).json();
-  await loadEntries();
+  catalogData = catalog;
+  allEntries = entries;
+  renderEntries();
   renderStats(); renderCatalog(); renderVariables(); renderExports(); renderReplay();
   $("#inspector").innerHTML = '<p class="muted">คลิกแถวในตารางด้านล่างเพื่อดู request/response ของแต่ละรายการ</p>';
   $("#copy-curl").disabled = true; $("#download-curl").hidden = true;

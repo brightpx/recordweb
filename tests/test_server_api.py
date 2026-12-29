@@ -125,6 +125,19 @@ def test_resume_unknown_bundle_404_and_bad_mode_400(tmp_path):
     assert client.post("/api/record/resume", json={"id": "sess1.record", "mode": "bogus"}).status_code == 400
 
 
+def test_list_entries_excludes_bodies_by_default(tmp_path):
+    """List endpoint must stay light (metadata only) on large bundles;
+    full bodies are only in the single-entry detail view."""
+    _make_bundle(tmp_path)
+    client = TestClient(create_app(tmp_path))
+    listed = client.get("/api/bundles/sess1.record/entries").json()
+    assert listed and "response_body" not in listed[0] and "request_body" not in listed[0]
+    full = client.get("/api/bundles/sess1.record/entries?with_bodies=true").json()
+    assert "response_body" in full[0]
+    detail = client.get("/api/bundles/sess1.record/entries/1").json()
+    assert "response_body" in detail
+
+
 def test_unknown_bundle_404(tmp_path):
     client = TestClient(create_app(tmp_path))
     assert client.get("/api/bundles/nope.record/entries").status_code == 404
