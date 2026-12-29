@@ -3,10 +3,11 @@
 Runs ONE natural-language browser task with a browser-use Agent and
 writes a JSON result ({url, task, successful, final_result, steps,
 error}) to --out. Provider/model/key come from the environment:
-  RW_AGENT_PROVIDER  openai (default) | anthropic | google
-  RW_LLM_API_KEY     API key (fallback: OPENAI_API_KEY / ANTHROPIC_API_KEY / GOOGLE_API_KEY)
+  RW_AGENT_PROVIDER  openai (default) | anthropic | google | opencode | opencode-go
+  RW_LLM_API_KEY     API key (fallback: provider env key, or OpenCode auth.json
+                     for the opencode/opencode-go providers)
   RW_LLM_MODEL       model id (per-provider defaults below)
-  RW_LLM_BASE_URL    OpenAI-compatible base URL (openai provider)
+  RW_LLM_BASE_URL    OpenAI-compatible base URL (openai-family providers)
 Vision stays enabled when the model supports it (browser-use captures
 screenshots for multimodal models); disable with --no-vision.
 
@@ -24,16 +25,35 @@ _DEFAULT_MODELS = {
     "openai": "gpt-4o-mini",
     "anthropic": "claude-sonnet-4-20250514",
     "google": "gemini-2.0-flash",
+    "opencode": "kimi-k3",
+    "opencode-go": "kimi-k3",
 }
 _PROVIDER_KEYS = {
     "openai": "OPENAI_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
     "google": "GOOGLE_API_KEY",
 }
+# OpenCode Console inference is OpenAI-compatible; Go keys live under /go.
+_OPENCODE_BASES = {
+    "opencode": "https://opencode.ai/inference/openai/v1",
+    "opencode-go": "https://opencode.ai/inference/go/openai/v1",
+}
 
 
 class AgentError(RuntimeError):
     pass
+
+
+def _opencode_auth_key(env, provider: str) -> str:
+    """Key for an OpenCode provider from its auth.json (never printed)."""
+    path = env.get("OPENCODE_AUTH_FILE") or str(
+        Path.home() / ".local" / "share" / "opencode" / "auth.json")
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return ""
+    entry = data.get(provider) if isinstance(data, dict) else None
+    return str(entry.get("key") or "") if isinstance(entry, dict) else ""
 
 
 def resolve_provider(env=None):
@@ -42,30 +62,115 @@ def resolve_provider(env=None):
     if provider not in _DEFAULT_MODELS:
         raise AgentError(f"unsupported RW_AGENT_PROVIDER={provider!r} "
                          f"(choices: {', '.join(sorted(_DEFAULT_MODELS))})")
-    key = (env.get("RW_LLM_API_KEY") or env.get(_PROVIDER_KEYS[provider]) or "").strip()
+    if provider in _OPENCODE_BASES:
+        key = (env.get("RW_LLM_API_KEY") or env.get("OPENCODE_API_KEY")
+               or _opencode_auth_key(env, provider) or "").strip()
+        base_url = (env.get("RW_LLM_BASE_URL") or _OPENCODE_BASES[provider]).strip()
+    else:
+        key = (env.get("RW_LLM_API_KEY") or env.get(_PROVIDER_KEYS[provider]) or "").strip()
+        base_url = (env.get("RW_LLM_BASE_URL") or "").strip()
     if not key:
+        hint = (_PROVIDER_KEYS.get(provider) or "RW_LLM_API_KEY")
+        if provider in _OPENCODE_BASES:
+            hint += " (or sign in to that provider in OpenCode so auth.json has its key)"
         raise AgentError(
             f"missing LLM API key for provider '{provider}': set RW_LLM_API_KEY "
-            f"(or {_PROVIDER_KEYS[provider]}) in the server environment")
+            f"(or {hint}) in the server environment")
     model = (env.get("RW_LLM_MODEL") or _DEFAULT_MODELS[provider]).strip()
-    base_url = (env.get("RW_LLM_BASE_URL") or "").strip()
     return provider, key, model, base_url
+
+
+_LIVE_PROXIES: list = []
+
+
+def _start_header_proxy(upstream_base: str, session_id: str):
+    """Loopback forwarder that stamps OpenCode's required headers
+    (x-opencode-session + own User-Agent) onto every request.
+    browser-use 1.0's ChatOpenAI exposes no header hook (its kwargs are
+    validated away), so headers must be added at the transport edge."""
+    import threading
+    import uuid
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import httpx as _httpx
+    upstream = upstream_base.rstrip("/")
+    client = _httpx.Client(timeout=300)
+
+    class Handler(BaseHTTPRequestHandler):
+        def _forward(self, method):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length else b""
+            headers = {k: v for k, v in self.headers.items()
+                       if k.lower() not in ("host", "content-length")}
+            headers["x-opencode-session"] = session_id
+            headers["User-Agent"] = "recordweb-agent/1.0"
+            target = upstream + self.path
+            try:
+                with client.stream(method, target, headers=headers,
+                                   content=body if method == "POST" else None) as r:
+                    self.send_response(r.status_code)
+                    for k, v in r.headers.items():
+                        if k.lower() not in ("content-length", "transfer-encoding", "connection"):
+                            self.send_header(k, v)
+                    self.end_headers()
+                    for chunk in r.iter_raw():
+                        self.wfile.write(chunk)
+            except Exception as exc:
+                self.send_response(502)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": f"proxy: {exc}"}).encode())
+
+        def do_POST(self):
+            self._forward("POST")
+
+        def do_GET(self):
+            self._forward("GET")
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    _LIVE_PROXIES.append((server, client))
+    return server.server_address[1]
+
+
+def _stop_header_proxies():
+    for server, client in _LIVE_PROXIES:
+        try:
+            server.shutdown()
+            server.server_close()
+        except Exception:
+            pass
+        try:
+            client.close()
+        except Exception:
+            pass
+    _LIVE_PROXIES.clear()
 
 
 def build_llm(env=None):
     """Construct the browser-use chat model for the configured provider.
     Imports browser_use lazily so missing-key errors surface cleanly
     (and unit tests need no browser-use install)."""
+    import uuid
     provider, key, model, base_url = resolve_provider(env)
     from browser_use.llm import ChatAnthropic, ChatGoogle, ChatOpenAI
-    if provider == "openai":
-        kwargs = {"model": model, "api_key": key}
+    if provider in ("openai", "opencode", "opencode-go"):
+        if provider in _OPENCODE_BASES:
+            # Go requires a stable per-conversation session header and a
+            # self-identifying user agent (docs: console/go); inject them
+            # via a loopback proxy since ChatOpenAI has no header hook.
+            port = _start_header_proxy(base_url, uuid.uuid4().hex)
+            return ChatOpenAI(model=model, api_key=key,
+                              base_url=f"http://127.0.0.1:{port}")
         if base_url:
             try:
-                return ChatOpenAI(base_url=base_url, **kwargs)
+                return ChatOpenAI(model=model, api_key=key, base_url=base_url)
             except TypeError:
                 pass
-        return ChatOpenAI(**kwargs)
+        return ChatOpenAI(model=model, api_key=key)
     if provider == "anthropic":
         return ChatAnthropic(model=model, api_key=key)
     return ChatGoogle(model=model, api_key=key)
@@ -89,20 +194,19 @@ async def run_task(url: str, task: str, max_steps: int = 50, headed: bool = True
     # (it would otherwise send visited URLs/final results off-machine).
     os.environ.setdefault("ANONYMIZED_TELEMETRY", "false")
     llm = llm if llm is not None else build_llm()
+    try:
+        return await _run_with_agent(url, task, max_steps, headed, use_vision, llm)
+    finally:
+        _stop_header_proxies()
+
+
+async def _run_with_agent(url, task, max_steps, headed, use_vision, llm) -> dict:
     agent = _make_agent(task, url, llm, headed=headed, use_vision=use_vision)
     history = await agent.run(max_steps=max_steps)
     result = {"url": url, "task": task, "successful": None,
               "final_result": None, "steps": 0, "error": None}
     try:
-        result["successful"] = bool(history.is_successful())
-    except Exception:
-        pass
-    try:
         result["final_result"] = history.final_result()
-    except Exception:
-        pass
-    try:
-        result["steps"] = len(history.history)
     except Exception:
         pass
     try:
@@ -111,6 +215,31 @@ async def run_task(url: str, task: str, max_steps: int = 50, headed: bool = True
             result["error"] = str(errs[-1])[:500]
     except Exception:
         pass
+    succ = None
+    try:
+        succ = history.is_successful()
+    except Exception:
+        pass
+    if succ is None:
+        try:
+            j = history.judgement()
+            if isinstance(j, dict):
+                succ = j.get("success", j.get("passed", j.get("is_successful")))
+            else:
+                succ = (getattr(j, "success", None) or getattr(j, "passed", None)
+                        or getattr(j, "is_successful", None))
+        except Exception:
+            pass
+    if succ is None and result["final_result"] and not result["error"]:
+        succ = True
+    result["successful"] = bool(succ) if succ is not None else None
+    try:
+        result["steps"] = int(history.number_of_steps())
+    except Exception:
+        try:
+            result["steps"] = len(history.history)
+        except Exception:
+            pass
     return result
 
 

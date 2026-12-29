@@ -118,6 +118,94 @@ def test_run_task_surfaces_history_errors(monkeypatch):
     assert "401" in result["error"]
 
 
+def test_resolve_opencode_go_from_auth_file(tmp_path):
+    import json as _json
+    from recordweb.agent.runner import resolve_provider
+    auth = tmp_path / "auth.json"
+    auth.write_text(_json.dumps({"opencode-go": {"key": "oc-go-key", "type": "api"}}))
+    env = {"RW_AGENT_PROVIDER": "opencode-go", "OPENCODE_AUTH_FILE": str(auth)}
+    provider, key, model, base = resolve_provider(env)
+    assert provider == "opencode-go"
+    assert key == "oc-go-key"
+    assert model == "kimi-k3"
+    assert base == "https://opencode.ai/inference/go/openai/v1"
+
+
+def test_build_llm_opencode_go_via_header_proxy(tmp_path, monkeypatch):
+    import json as _json
+    from recordweb.agent import runner as runner_mod
+    captured = {}
+
+    class FakeChat:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    llm_mod = types.ModuleType("browser_use.llm")
+    llm_mod.ChatOpenAI = FakeChat
+    llm_mod.ChatAnthropic = FakeChat
+    llm_mod.ChatGoogle = FakeChat
+    bu_mod = types.ModuleType("browser_use")
+    bu_mod.llm = llm_mod
+    monkeypatch.setitem(sys.modules, "browser_use", bu_mod)
+    monkeypatch.setitem(sys.modules, "browser_use.llm", llm_mod)
+    auth = tmp_path / "auth.json"
+    auth.write_text(_json.dumps({"opencode-go": {"key": "oc-go-key", "type": "api"}}))
+    try:
+        runner_mod.build_llm({"RW_AGENT_PROVIDER": "opencode-go",
+                              "OPENCODE_AUTH_FILE": str(auth)})
+        assert captured["base_url"].startswith("http://127.0.0.1:")
+        assert captured["model"] == "kimi-k3"
+        assert captured["api_key"] == "oc-go-key"
+    finally:
+        runner_mod._stop_header_proxies()
+
+
+def test_header_proxy_forwards_session_and_ua():
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import httpx
+
+    seen = {}
+
+    class Upstream(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            seen["body"] = self.rfile.read(length)
+            seen["session"] = self.headers.get("x-opencode-session")
+            seen["ua"] = self.headers.get("User-Agent")
+            seen["auth"] = self.headers.get("Authorization")
+            seen["path"] = self.path
+            payload = b'{"ok": true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *a):
+            pass
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    from recordweb.agent import runner as runner_mod
+    port = runner_mod._start_header_proxy(
+        f"http://127.0.0.1:{upstream.server_address[1]}/v1", "sess-xyz")
+    try:
+        r = httpx.post(f"http://127.0.0.1:{port}/chat/completions",
+                       json={"model": "kimi-k3", "messages": []},
+                       headers={"Authorization": "Bearer oc-go-key"}, timeout=10)
+        assert r.status_code == 200 and r.json() == {"ok": True}
+        assert seen["session"] == "sess-xyz"
+        assert seen["ua"] == "recordweb-agent/1.0"
+        assert seen["auth"] == "Bearer oc-go-key"
+        assert seen["path"] == "/v1/chat/completions"
+        assert b'"kimi-k3"' in seen["body"]
+    finally:
+        runner_mod._stop_header_proxies()
+        upstream.shutdown()
+
+
 def test_build_llm_missing_key_raises(monkeypatch):
     from recordweb.agent.runner import AgentError, build_llm
     for k in ("RW_LLM_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY"):
