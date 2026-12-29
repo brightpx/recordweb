@@ -27,6 +27,17 @@ def test_build_chrome_command_uses_debug_port_and_separate_profile():
     assert "http://x/" not in cmd
 
 
+def test_should_reuse_last_page_only_when_blank_newtab():
+    """navigate_via_cdp must target the newest blank tab (the window the
+    user actually sees) instead of pages[0] hidden in an older window;
+    when the last page has real content, open a fresh page instead."""
+    from recordweb.recorder.chrome_launcher import _should_reuse_last_page
+    assert _should_reuse_last_page(["https://shop.example/a", "chrome://new-tab-page/"]) is True
+    assert _should_reuse_last_page(["https://shop.example/a", "about:blank"]) is True
+    assert _should_reuse_last_page(["chrome://new-tab-page/", "https://shop.example/a"]) is False
+    assert _should_reuse_last_page([]) is False
+
+
 def test_build_chrome_command_with_proxy():
     cmd = build_chrome_command(r"C:\Chrome\chrome.exe", r"C:\prof", proxy_server="127.0.0.1:18080")
     assert "--proxy-server=127.0.0.1:18080" in cmd

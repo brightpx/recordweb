@@ -60,6 +60,16 @@ def build_chrome_command(exe, profile_dir, port=9222, url=None, proxy_server=Non
     return cmd
 
 
+def _should_reuse_last_page(urls) -> bool:
+    """True when the newest tab is a blank new-tab page — reuse it so the
+    navigation lands in the window the user is actually looking at
+    (reusing pages[0] navigates a hidden older window instead)."""
+    if not urls:
+        return False
+    last = urls[-1] or ""
+    return last in ("", "about:blank") or last.startswith("chrome://new-tab-page")
+
+
 def navigate_via_cdp(port: int, url: str, timeout: int = 15000) -> None:
     """Open `url` in the Chrome already listening on `port`, then detach
     (the browser window stays open and uncontrolled afterwards)."""
@@ -67,7 +77,16 @@ def navigate_via_cdp(port: int, url: str, timeout: int = 15000) -> None:
     with sync_playwright() as p:
         browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{port}", timeout=timeout)
         context = browser.contexts[0] if browser.contexts else browser.new_context()
-        page = context.pages[0] if context.pages else context.new_page()
+        urls = []
+        for pg in context.pages:
+            try:
+                urls.append(pg.url)
+            except Exception:
+                urls.append("")
+        if context.pages and _should_reuse_last_page(urls):
+            page = context.pages[-1]
+        else:
+            page = context.new_page()
         try:
             # Fresh fetches so the recorder behind this browser's proxy
             # actually sees every resource (disk-cache hits bypass it).
@@ -78,6 +97,10 @@ def navigate_via_cdp(port: int, url: str, timeout: int = 15000) -> None:
             pass
         try:
             page.goto(url, wait_until="load", timeout=30000)
+        except Exception:
+            pass
+        try:
+            page.bring_to_front()
         except Exception:
             pass
 
