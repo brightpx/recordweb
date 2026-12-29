@@ -200,16 +200,27 @@ def test_list_bundles_derives_start_url_when_manifest_empty(tmp_path):
     and detail APIs must still surface the original page URL (derived
     from the first HTML document entry) for display in the sidebar."""
     w = BundleWriter(tmp_path / "mitm1.record", meta={})
-    w.append_entry({
-        "id": "1", "seq": 1, "startedDateTime": "t",
-        "request": {"method": "POST", "url": "https://shop.example/api/track", "headers": []},
-        "response": {"status": 200, "headers": [], "content": {"mimeType": "application/json"}},
-        "resourceType": "fetch"}, resp_body=b"{}")
-    w.append_entry({
-        "id": "2", "seq": 2, "startedDateTime": "t",
-        "request": {"method": "GET", "url": "https://shop.example/th", "headers": []},
-        "response": {"status": 200, "headers": [], "content": {"mimeType": "text/html"}},
-        "resourceType": "document"}, resp_body=b"<!DOCTYPE html><html></html>")
+
+    def _entry(seq, method, url, mime, rtype, body):
+        return ({"id": str(seq), "seq": seq, "startedDateTime": "t",
+                 "request": {"method": method, "url": url, "headers": []},
+                 "response": {"status": 200, "headers": [], "content": {"mimeType": mime}},
+                 "resourceType": rtype}, body)
+
+    # Tracker pixels returning HTML-ish responses must not win over the
+    # real site host (which has the most entries overall).
+    for i in range(3):
+        e, body = _entry(i + 1, "GET", f"https://www.google.com/measurement/1p-conversion/?r={i}",
+                         "text/html", "document", b"<html>pixel</html>")
+        w.append_entry(e, resp_body=body)
+    e, body = _entry(4, "POST", "https://shop.example/api/track", "application/json", "fetch", b"{}")
+    w.append_entry(e, resp_body=body)
+    e, body = _entry(5, "GET", "https://shop.example/th", "text/html", "document",
+                     b"<!DOCTYPE html><html></html>")
+    w.append_entry(e, resp_body=body)
+    for j, seq in enumerate((6, 7)):
+        e, body = _entry(seq, "POST", f"https://shop.example/api/x{j}", "application/json", "fetch", b"{}")
+        w.append_entry(e, resp_body=body)
     w.finalize()
     client = TestClient(create_app(tmp_path))
     listed = client.get("/api/bundles").json()

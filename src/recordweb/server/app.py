@@ -180,8 +180,13 @@ def create_app(recordings_dir) -> FastAPI:
             return url
         try:
             from collections import Counter
+            entries = bundle.entries()
+            host_counts = Counter(
+                urlsplit((e.get("request") or {}).get("url") or "").hostname or ""
+                for e in entries
+                if ((e.get("request") or {}).get("url") or "").startswith(("http://", "https://")))
             cands = []
-            for e in bundle.entries():
+            for e in entries:
                 req = e.get("request") or {}
                 if (req.get("method") or "").upper() != "GET":
                     continue
@@ -195,11 +200,11 @@ def create_app(recordings_dir) -> FastAPI:
                 depth = len([s for s in parsed.path.split("/") if s])
                 cands.append((depth, e.get("seq", 0), u, parsed.hostname or ""))
             if cands:
-                counts = Counter(c[3] for c in cands)
-                host = max({c[3] for c in cands}, key=lambda h: counts[h])
+                # Main host = most entries overall (tracker pixels can
+                # outnumber real HTML documents on their own host).
+                host = max({c[3] for c in cands}, key=lambda h: host_counts.get(h, 0))
                 cands = sorted(c for c in cands if c[3] == host)
                 return cands[0][2]
-            entries = bundle.entries()
             return ((entries[0].get("request") or {}).get("url") or "") if entries else ""
         except Exception:
             return ""
