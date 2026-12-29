@@ -13,6 +13,13 @@ class CdpCapture:
     def enable(self):
         try:
             self.session.send("Network.enable")
+            try:
+                # Force fresh fetches through the recorder/proxy instead of
+                # cache hits, which would leave resources missing from the
+                # bundle (a reused profile's disk cache hides them).
+                self.session.send("Network.clearBrowserCache")
+            except Exception:
+                pass
             self.session.on("Network.responseReceived", self._on_response)
         except Exception:
             pass

@@ -69,6 +69,14 @@ def navigate_via_cdp(port: int, url: str, timeout: int = 15000) -> None:
         context = browser.contexts[0] if browser.contexts else browser.new_context()
         page = context.pages[0] if context.pages else context.new_page()
         try:
+            # Fresh fetches so the recorder behind this browser's proxy
+            # actually sees every resource (disk-cache hits bypass it).
+            cdp = context.new_cdp_session(page)
+            cdp.send("Network.enable")
+            cdp.send("Network.clearBrowserCache")
+        except Exception:
+            pass
+        try:
             page.goto(url, wait_until="load", timeout=30000)
         except Exception:
             pass

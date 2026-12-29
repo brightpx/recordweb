@@ -31,6 +31,16 @@ def _parse_cookies(value: str) -> dict:
     return out
 
 
+def _match_template(url: str) -> str:
+    """Path key for matching. Cloudflare image-resizing URLs embed the
+    original image URL after a width/format prefix — key those by the
+    original filename so any requested width matches the recording."""
+    path = urlsplit(url).path or "/"
+    if "/cdn-cgi/image/" in path:
+        return "/cdn-image/" + path.rstrip("/").rsplit("/", 1)[-1]
+    return normalize_path(url)
+
+
 def _lower_headers(headers: dict) -> dict:
     return {str(k).lower(): v for k, v in (headers or {}).items()}
 
@@ -130,7 +140,7 @@ class _Cand:
         self.entry = entry
         req = entry.get("request") or {}
         parsed = urlsplit(req.get("url", ""))
-        self.template = normalize_path(req.get("url", ""))
+        self.template = _match_template(req.get("url", ""))
         self.host = parsed.hostname or ""
         headers = {str(h.get("name", "")).lower(): h.get("value", "")
                    for h in (req.get("headers") or [])}
@@ -200,7 +210,7 @@ class BundleMatcher:
     def match(self, method: str, url: str, headers: dict, body: bytes = b"",
               resource_type: str = ""):
         parsed = urlsplit(url)
-        template = normalize_path(url)
+        template = _match_template(url)
         host = parsed.hostname or ""
         lower = _lower_headers(headers)
         cookies = _parse_cookies(lower.get("cookie", ""))
@@ -317,9 +327,10 @@ class BrowserReplaySession:
 
     def __init__(self, bundle_root, start_url: str | None = None, headed: bool = True,
                  localhost_port: int | None = 8766, seed_account: bool = True,
-                 intercept: bool = True):
+                 intercept: bool = True, live_images: bool = False):
         self.seed_account = seed_account
         self.intercept = intercept
+        self.live_images = live_images
         self.click_results = []
         self.bundle = bundle_root if isinstance(bundle_root, Bundle) else read_bundle(bundle_root)
         self.matcher = BundleMatcher(self.bundle)
@@ -405,7 +416,10 @@ class BrowserReplaySession:
                                     req.post_data_buffer or b"",
                                     resource_type=req.resource_type)
         if entry is None:
-            route.abort()
+            if self.live_images and getattr(req, "resource_type", "") == "image":
+                route.continue_()  # public CDN asset missing from recording (cache gap)
+            else:
+                route.abort()
             return
         status, headers, body = self.matcher.serve(
             entry, rewrite_for_localhost=self.localhost_port is not None)

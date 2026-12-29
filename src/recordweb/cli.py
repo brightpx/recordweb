@@ -52,6 +52,8 @@ def main(argv=None) -> int:
     p.add_argument("--speed", type=float, default=1.0, help="click playback speed multiplier")
     p.add_argument("--live", action="store_true",
                    help="play clicks on the REAL website instead of the offline bundle replay")
+    p.add_argument("--live-images", action="store_true",
+                   help="fall back to the real network only for images missing from the bundle")
 
     p = sub.add_parser("loadtest", help="replay recorded clicks with many virtual users (offline by default)")
     p.add_argument("--bundle", required=True)
@@ -140,7 +142,8 @@ def main(argv=None) -> int:
         with BrowserReplaySession(args.bundle, start_url=args.url or None,
                                   headed=not args.headless,
                                   localhost_port=None if (args.origin or args.live) else args.port,
-                                  intercept=not args.live) as session:
+                                  intercept=not args.live,
+                                  live_images=args.live_images) as session:
             print(f"Browser replay เปิดที่ {session.start_url}")
             if args.live:
                 print("โหมด LIVE: เล่นคลิกบนเว็บจริง (request ออกเน็ตจริง)")

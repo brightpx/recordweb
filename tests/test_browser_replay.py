@@ -39,6 +39,27 @@ def _auth_bundle(tmp_path):
     return read_bundle(tmp_path / "auth.record")
 
 
+def test_matcher_matches_cdn_image_any_width(tmp_path):
+    """Cloudflare image-resizing URLs embed the original image path after
+    a width/format prefix (/cdn-cgi/image/width=256,.../https://host/x.png).
+    Replay browsers request different widths than the recorder did, so
+    matching must key on the original filename, not the full path."""
+    from recordweb.bundle.writer import BundleWriter as BW
+    w = BW(tmp_path / "img.record", meta={})
+    w.append_entry({"id": "1", "seq": 1, "startedDateTime": "t",
+                    "request": {"method": "GET",
+                                "url": "https://prod-apac-r2.popmart.com/cdn-cgi/image/width=25,format=webp/https://prod-apac-r2.popmart.com/migration/th/box_robot_.png",
+                                "headers": []},
+                    "response": {"status": 200, "headers": [{"name": "Content-Type", "value": "image/webp"}],
+                                 "content": {"mimeType": "image/webp"}},
+                    "resourceType": "image"}, resp_body=b"imgbytes")
+    w.finalize()
+    from recordweb.bundle.reader import read_bundle
+    m = BundleMatcher(read_bundle(tmp_path / "img.record"))
+    hit = m.match("GET", "https://prod-apac-r2.popmart.com/cdn-cgi/image/width=256%2Cformat=webp/https://prod-apac-r2.popmart.com/migration/th/box_robot_.png", {}, b"")
+    assert hit is not None and hit["seq"] == 1
+
+
 def test_matcher_uses_cookie_and_progression_for_session(tmp_path):
     m = BundleMatcher(_auth_bundle(tmp_path))
     pre = m.match("GET", f"{API}/api/auth/get-session", {}, b"")
@@ -266,6 +287,33 @@ def test_wait_until_closed_stops_on_stop_file(tmp_path):
     s.page = FakePage()
     s.wait_until_closed(stop_file=stop)  # must return, not hang
     assert calls["n"] >= 2
+
+
+def test_live_images_fallback_continues_unmatched_image(monkeypatch):
+    """With live_images on, an unmatched image request falls through to
+    the real network (public CDN assets missing from the recording due
+    to browser cache); everything else still aborts offline."""
+    from types import SimpleNamespace
+    # build a session object without launching a browser (init only reads bundle)
+    import tempfile
+    from pathlib import Path as _P
+    tmp = _P(tempfile.mkdtemp())
+    sess = BrowserReplaySession(_auth_bundle(tmp), headed=False, live_images=True)
+
+    calls = []
+    class FakeRoute:
+        request = SimpleNamespace(method="GET", url="https://cdn.example.com/missing.png",
+                                  headers={}, post_data_buffer=None, resource_type="image")
+        def continue_(self): calls.append("continue")
+        def abort(self): calls.append("abort")
+        def fulfill(self, **kw): calls.append("fulfill")
+
+    sess._handle_route(FakeRoute())
+    assert calls == ["continue"]
+
+    sess2 = BrowserReplaySession(sess.bundle, headed=False, live_images=False)
+    sess2._handle_route(FakeRoute())
+    assert calls == ["continue", "abort"]
 
 
 def test_browser_replay_clickable_fixture_flow(base_url, tmp_path):
