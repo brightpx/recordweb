@@ -1,7 +1,31 @@
 const $ = (s) => document.querySelector(s);
 let current = null, allEntries = [], catalogData = null;
 let selectedSeq = null, templateSeqs = null, templateLabel = "";
-let replayInfo = null; // {bundle, url, port}
+let replayInfo = null; // {bundle, url, port} synced from server status
+
+// ── global progress + busy helpers ───────────────────────────────────
+let pendingOps = 0;
+function progressBump(delta) {
+  pendingOps = Math.max(0, pendingOps + delta);
+  $("#progress-bar").classList.toggle("active", pendingOps > 0);
+}
+async function apiFetch(url, opts) {
+  progressBump(1);
+  try { return await fetch(url, opts); } finally { progressBump(-1); }
+}
+function setBusy(btn, busy, busyText) {
+  if (!btn) return;
+  if (busy) {
+    btn.dataset.origText = btn.textContent;
+    btn.disabled = true;
+    btn.classList.add("busy");
+    if (busyText) btn.textContent = busyText;
+  } else {
+    btn.disabled = false;
+    btn.classList.remove("busy");
+    if (btn.dataset.origText) btn.textContent = btn.dataset.origText;
+  }
+}
 
 const esc = (t) => { const d = document.createElement("div"); d.textContent = t ?? ""; return d.innerHTML; };
 const redacted = () => !$("#raw-toggle").checked;
@@ -40,24 +64,27 @@ const prettyBody = (text) => {
 
 // ── bundles ──────────────────────────────────────────────────────────
 async function loadBundles() {
-  const list = await (await fetch("/api/bundles")).json();
-  const ul = $("#bundle-list"); ul.innerHTML = "";
-  if (!list.length) {
-    ul.innerHTML = '<li class="muted">ยังไม่มี recording — กด “เริ่มบันทึก” เพื่อสร้างอันแรก</li>';
-    return;
-  }
-  for (const b of list) {
-    const li = document.createElement("li");
-    li.className = "bundle-item" + (b.id === current ? " active" : "");
-    const when = b.created_at ? new Date(b.created_at).toLocaleString("th-TH") : "";
-    li.innerHTML = `<div class="bid"></div><div class="bmeta"></div>`;
-    li.querySelector(".bid").textContent = b.id;
-    li.querySelector(".bmeta").textContent = `${when} · ${b.stats.entries ?? "?"} entries · ${b.start_url || ""}`;
-    li.onclick = () => openBundle(b.id);
-    // No per-card resume button here: the detail view already has the
-    // resume bar (with mode selector) — one clear place for it.
-    ul.append(li);
-  }
+  const btn = $("#refresh");
+  setBusy(btn, true);
+  try {
+    const list = await (await apiFetch("/api/bundles")).json();
+    const ul = $("#bundle-list"); ul.innerHTML = "";
+    if (!list.length) {
+      ul.innerHTML = '<li class="muted">ยังไม่มี recording — กด “เริ่มบันทึก” เพื่อสร้างอันแรก</li>';
+      return;
+    }
+    list.forEach((b, idx) => {
+      const li = document.createElement("li");
+      li.className = "bundle-item" + (b.id === current ? " active" : "");
+      li.style.animationDelay = `${idx * 45}ms`;
+      const when = b.created_at ? new Date(b.created_at).toLocaleString("th-TH") : "";
+      li.innerHTML = `<div class="bid"></div><div class="bmeta"></div>`;
+      li.querySelector(".bid").textContent = b.id;
+      li.querySelector(".bmeta").textContent = `${when} · ${b.stats.entries ?? "?"} entries · ${b.start_url || ""}`;
+      li.onclick = () => openBundle(b.id);
+      ul.append(li);
+    });
+  } finally { setBusy(btn, false); }
 }
 
 async function openBundle(id) {
@@ -67,10 +94,10 @@ async function openBundle(id) {
   $("#detail-title").textContent = id;
   document.querySelectorAll(".bundle-item").forEach(el =>
     el.classList.toggle("active", el.querySelector(".bid")?.textContent === id));
-  const detail = await (await fetch(`/api/bundles/${id}`)).json().catch(() => ({}));
+  const detail = await (await apiFetch(`/api/bundles/${id}`)).json().catch(() => ({}));
   const m = detail.manifest || {};
   $("#detail-meta").textContent = [m.start_url, m.created_at && new Date(m.created_at).toLocaleString("th-TH")].filter(Boolean).join(" · ");
-  catalogData = await (await fetch(`/api/bundles/${id}/catalog`)).json();
+  catalogData = await (await apiFetch(`/api/bundles/${id}/catalog`)).json();
   await loadEntries();
   renderStats(); renderCatalog(); renderVariables(); renderExports(); renderReplay();
   $("#inspector").innerHTML = '<p class="muted">คลิกแถวในตารางด้านล่างเพื่อดู request/response ของแต่ละรายการ</p>';
@@ -78,7 +105,7 @@ async function openBundle(id) {
 }
 
 async function loadEntries() {
-  allEntries = await (await fetch(`/api/bundles/${current}/entries?redacted=${redacted()}`)).json();
+  allEntries = await (await apiFetch(`/api/bundles/${current}/entries?redacted=${redacted()}`)).json();
   renderEntries();
 }
 
@@ -90,8 +117,8 @@ function renderStats() {
     [catalogData?.endpoints?.length ?? 0, "endpoints (catalog)"],
     [catalogData?.variables?.length ?? 0, "ตัวแปรที่พบ"],
   ];
-  $("#stats-cards").innerHTML = cards.map(([n, l]) =>
-    `<div class="stat"><div class="num">${n}</div><div class="lbl">${l}</div></div>`).join("");
+  $("#stats-cards").innerHTML = cards.map(([n, l], i) =>
+    `<div class="stat" style="animation-delay:${i * 60}ms"><div class="num">${n}</div><div class="lbl">${l}</div></div>`).join("");
 }
 
 function renderCatalog() {
@@ -151,15 +178,18 @@ function renderReplay() {
   btn.className = "btn " + (isThis ? "danger" : "primary");
   btn.textContent = isThis ? "■ หยุด mock replay" : "▶ เปิด mock replay (offline)";
   btn.onclick = async () => {
-    if (isThis) {
-      await fetch(`/api/bundles/${current}/replay/stop`, { method: "POST" });
-      replayInfo = null; renderReplay(); toast("หยุด mock replay แล้ว");
-    } else {
-      const r = await (await fetch(`/api/bundles/${current}/replay`, { method: "POST" })).json();
-      if (!r.url) { toast("เปิด replay ไม่สำเร็จ: " + JSON.stringify(r)); return; }
-      replayInfo = { bundle: current, url: r.url, port: r.port };
-      renderReplay(); toast("mock replay เปิดที่ " + r.url);
-    }
+    setBusy(btn, true, isThis ? "กำลังหยุด…" : "กำลังเปิด…");
+    try {
+      if (isThis) {
+        await apiFetch(`/api/bundles/${current}/replay/stop`, { method: "POST" });
+        replayInfo = null; renderReplay(); toast("หยุด mock replay แล้ว");
+      } else {
+        const r = await (await apiFetch(`/api/bundles/${current}/replay`, { method: "POST" })).json();
+        if (!r.url) { toast("เปิด replay ไม่สำเร็จ: " + JSON.stringify(r)); return; }
+        replayInfo = { bundle: current, url: r.url, port: r.port };
+        renderReplay(); toast("mock replay เปิดที่ " + r.url);
+      }
+    } finally { setBusy(btn, false); }
   };
   area.append(btn);
   if (isThis) {
@@ -224,7 +254,7 @@ async function openEntry(seq) {
   selectedSeq = seq;
   document.querySelectorAll("#entries tr[data-seq]").forEach(tr =>
     tr.classList.toggle("selected", Number(tr.dataset.seq) === seq));
-  const e = await (await fetch(`/api/bundles/${current}/entries/${seq}?redacted=${redacted()}`)).json();
+  const e = await (await apiFetch(`/api/bundles/${current}/entries/${seq}?redacted=${redacted()}`)).json();
   renderInspector(e);
   const dl = $("#download-curl");
   dl.href = exportHref("curl", seq); dl.hidden = false;
@@ -281,16 +311,33 @@ async function pollStatus() {
   try {
     const s = await (await fetch("/api/record/status")).json();
     const pill = $("#status-pill"), txt = $("#status-text");
+    const startBtn = $("#start"), stopBtn = $("#stop");
+    const startBusy = startBtn.classList.contains("busy");
+    const stopBusy = stopBtn.classList.contains("busy");
     if (s.running) {
       pill.classList.add("running"); pill.classList.remove("idle");
       txt.textContent = `กำลังบันทึก ${s.id || ""}`;
-      $("#start").disabled = true; $("#stop").disabled = false;
+      if (!startBusy) startBtn.disabled = true;
+      if (!stopBusy) stopBtn.disabled = false;
     } else {
       const was = pill.classList.contains("running");
       pill.classList.remove("running"); pill.classList.add("idle");
       txt.textContent = "พร้อมบันทึก";
-      $("#start").disabled = false; $("#stop").disabled = true;
+      if (!startBusy) startBtn.disabled = false;
+      if (!stopBusy) stopBtn.disabled = true;
       if (was) { toast("โปรเซสบันทึกหยุดแล้ว — โหลดรายการใหม่"); loadBundles(); }
+    }
+    // Sync the mock-replay button with the server's actual replay state
+    // (it survives page reloads; a stale local state would show wrong).
+    if (s.replay_running && s.replay_port) {
+      const url = `http://127.0.0.1:${s.replay_port}`;
+      if (!replayInfo || replayInfo.url !== url) {
+        replayInfo = { bundle: s.replay_bundle || current, url, port: s.replay_port };
+        renderReplay();
+      }
+    } else if (replayInfo) {
+      replayInfo = null;
+      renderReplay();
     }
   } catch (_) { /* server down: keep UI as-is */ }
 }
@@ -300,31 +347,44 @@ $("#start").onclick = async () => {
   const url = $("#url").value.trim();
   const cdp = $("#cdp").checked;
   if (!url && !cdp) { toast("ใส่ URL ก่อน หรือติ๊กใช้ Chrome ปกติ (CDP)"); return; }
-  const r = await fetch("/api/record/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url, cdp }) });
-  const d = await r.json().catch(() => ({}));
-  if (!r.ok) { toast("เริ่มบันทึกไม่สำเร็จ: " + JSON.stringify(d)); return; }
-  toast(`กำลังบันทึก ${d.id} — ทำ flow ในหน้าต่างเบราว์เซอร์`);
-  pollStatus();
+  const btn = $("#start");
+  setBusy(btn, true, "กำลังเริ่ม…");
+  try {
+    const r = await apiFetch("/api/record/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url, cdp }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { toast("เริ่มบันทึกไม่สำเร็จ: " + JSON.stringify(d)); return; }
+    toast(`กำลังบันทึก ${d.id} — ทำ flow ในหน้าต่างเบราว์เซอร์`);
+  } finally { setBusy(btn, false); pollStatus(); }
 };
 $("#stop").onclick = async () => {
-  await fetch("/api/record/stop", { method: "POST" });
-  toast("หยุดบันทึกแล้ว");
-  pollStatus(); loadBundles();
+  const btn = $("#stop");
+  setBusy(btn, true, "กำลังหยุด…");
+  try {
+    await apiFetch("/api/record/stop", { method: "POST" });
+    toast("หยุดบันทึกแล้ว");
+  } finally { setBusy(btn, false); pollStatus(); loadBundles(); }
 };
+
 async function resumeRecording(id, mode) {
-  const r = await fetch("/api/record/resume", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id, mode: mode || "mitm" }) });
-  const d = await r.json().catch(() => ({}));
-  if (!r.ok) { toast("บันทึกต่อไม่สำเร็จ: " + JSON.stringify(d)); return; }
-  toast(`กำลังบันทึกต่อ ${d.id} (${d.mode}) — ทำ flow ในหน้าต่าง Chrome ที่เปิดให้`);
-  pollStatus();
+  const btn = $("#resume-btn");
+  setBusy(btn, true, "กำลังบันทึกต่อ…");
+  try {
+    const r = await apiFetch("/api/record/resume", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id, mode: mode || "mitm" }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { toast("บันทึกต่อไม่สำเร็จ: " + JSON.stringify(d)); return; }
+    toast(`กำลังบันทึกต่อ ${d.id} (${d.mode}) — ทำ flow ในหน้าต่าง Chrome ที่เปิดให้`);
+  } finally { setBusy(btn, false); pollStatus(); }
 }
 $("#resume-btn").onclick = () => { if (current) resumeRecording(current, $("#resume-mode").value); };
 $("#refresh").onclick = loadBundles;
 $("#import-file").addEventListener("change", async (e) => {
   const f = e.target.files[0]; if (!f) return;
   const fd = new FormData(); fd.append("file", f);
-  const r = await fetch("/api/bundles/import", { method: "POST", body: fd });
-  toast(r.ok ? "นำเข้า bundle สำเร็จ" : "นำเข้าไม่สำเร็จ: " + (await r.text()));
+  setBusy($("#refresh"), true);
+  try {
+    const r = await apiFetch("/api/bundles/import", { method: "POST", body: fd });
+    toast(r.ok ? "นำเข้า bundle สำเร็จ" : "นำเข้าไม่สำเร็จ: " + (await r.text()));
+  } finally { setBusy($("#refresh"), false); }
   loadBundles();
 });
 
@@ -340,9 +400,13 @@ $("#raw-toggle").addEventListener("change", async (e) => {
 });
 $("#copy-curl").onclick = async () => {
   if (!selectedSeq) return;
-  const text = await (await fetch(exportHref("curl", selectedSeq))).text();
-  if (navigator.clipboard) { await navigator.clipboard.writeText(text); toast("คัดลอก cURL แล้ว"); }
-  else toast("เบราว์เซอร์นี้ไม่รองรับ clipboard — ใช้ปุ่มดาวน์โหลด .sh แทน");
+  const btn = $("#copy-curl");
+  setBusy(btn, true, "กำลังคัดลอก…");
+  try {
+    const text = await (await apiFetch(exportHref("curl", selectedSeq))).text();
+    if (navigator.clipboard) { await navigator.clipboard.writeText(text); toast("คัดลอก cURL แล้ว"); }
+    else toast("เบราว์เซอร์นี้ไม่รองรับ clipboard — ใช้ปุ่มดาวน์โหลด .sh แทน");
+  } finally { setBusy(btn, false); }
 };
 document.addEventListener("keydown", (e) => {
   if (e.key === "/" && !["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) {

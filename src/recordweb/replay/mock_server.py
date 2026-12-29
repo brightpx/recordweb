@@ -3,6 +3,7 @@ recorded; it never proxies to the network."""
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
@@ -81,6 +82,23 @@ def create_app(bundle_root, config: ReplayConfig | None = None) -> FastAPI:
     cursors: dict[tuple, int] = {}
 
     app = FastAPI(title="recordweb-replay")
+
+    @app.get("/")
+    def mock_index():
+        from fastapi.responses import HTMLResponse
+        import html as _html
+        paths, seen = [], set()
+        for e in entries:
+            p = urlsplit((e.get("request") or {}).get("url", "")).path
+            if p and p not in seen:
+                seen.add(p); paths.append(p)
+        items = "".join(f'<li><a href="{_html.escape(p, quote=True)}">{_html.escape(p)}</a></li>'
+                        for p in paths[:60])
+        return HTMLResponse(
+            "<!doctype html><meta charset=utf-8><title>RecordWeb mock replay</title>"
+            "<h1>RecordWeb mock replay</h1>"
+            "<p>Recorded responses served locally (offline). Pick a recorded path:</p>"
+            f"<ul>{items}</ul>")
 
     @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"])
     async def replay(path: str, request: Request):

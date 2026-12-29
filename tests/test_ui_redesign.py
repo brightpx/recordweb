@@ -12,11 +12,15 @@ def test_midnight_theme_and_layout(tmp_path):
                        "catalog-panel", "variables-panel", "entries-table",
                        "inspector", "export-bar", "replay-area", "raw-warning",
                        "filter-input", "kind-filter", "active-template-chip",
-                       "resume-btn", "resume-mode"):
+                       "resume-btn", "resume-mode", "progress-bar"):
         assert f'id="{element_id}"' in html, element_id
     css = client.get("/static/style.css").text
     assert "--bg:" in css and "#070b16" in css  # midnight background token
     assert ".method-get" in css and ".inspector" in css
+    # animations + progressbar + busy-button states
+    assert "@keyframes fadeUp" in css and "@keyframes progress-slide" in css
+    assert "#progress-bar" in css and ".btn.busy" in css
+    assert "prefers-reduced-motion" in css
 
 
 def test_app_js_has_structured_inspector_and_actions(tmp_path):
@@ -33,4 +37,8 @@ def test_app_js_has_structured_inspector_and_actions(tmp_path):
     # replay shows its URL inline (no alert), status polling drives the pill
     assert "replay-area" in js
     assert "pollStatus" in js
+    # pollStatus must sync the mock button from server replay state
+    assert "replay_port" in js and "replay_running" in js
+    # global progress + busy-button handling wired through apiFetch/setBusy
+    assert "apiFetch" in js and "setBusy" in js and "progressBump" in js
     assert "alert(" not in js  # toasts instead of modal alerts

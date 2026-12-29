@@ -46,6 +46,14 @@ def test_replay_query_mismatch_and_unknown_404(tmp_path):
     assert r.json()["path"] == "/api/never-recorded"
 
 
+def test_mock_root_shows_landing_page_not_404(tmp_path):
+    client = TestClient(create_app(_bundle(tmp_path)))
+    r = client.get("/")
+    assert r.status_code == 200
+    assert "text/html" in r.headers.get("content-type", "")
+    assert "/api/seats" in r.text  # links to recorded paths
+
+
 def test_replay_strict_sequence(tmp_path):
     client = TestClient(create_app(_bundle(tmp_path),
                                    ReplayConfig(strict_sequence=True)))

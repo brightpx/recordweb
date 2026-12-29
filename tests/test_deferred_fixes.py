@@ -59,6 +59,12 @@ def test_replay_bind_ephemeral_port_and_stop(tmp_path):
     assert port > 0
     resp = httpx.get(f"http://127.0.0.1:{port}/api/seats", timeout=5)
     assert resp.status_code == 200 and resp.json()["token"] == "supersecretvalue"
+    # status endpoint must tell the UI the live replay port/bundle so the
+    # mock button can render the correct state (not a stale one)
+    st = client.get("/api/record/status").json()
+    assert st["replay_running"] is True
+    assert st["replay_port"] == port
+    assert st["replay_bundle"] == "b.record"
     r2 = client.post("/api/bundles/b.record/replay/stop")
     assert r2.status_code == 200
 

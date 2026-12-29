@@ -273,7 +273,9 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         replay = state.get("replay")
         replay_running = bool(replay and replay["thread"].is_alive())
         return {"running": running, "id": state.get("recorder_id"),
-                "pid": getattr(proc, "pid", None), "replay_running": replay_running}
+                "pid": getattr(proc, "pid", None), "replay_running": replay_running,
+                "replay_port": replay["port"] if replay_running else None,
+                "replay_bundle": state.get("replay_bundle") if replay_running else None}
 
     @app.post("/api/bundles/{bundle_id}/replay")
     def replay_start(bundle_id: str, strict_sequence: bool = False):
@@ -282,6 +284,7 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         if current is not None and current["thread"].is_alive():
             raise HTTPException(409, "replay already running")
         state["replay"] = _start_replay_inprocess(recordings / bundle_id, strict_sequence)
+        state["replay_bundle"] = bundle_id
         port = state["replay"]["port"]
         return {"port": port, "url": f"http://127.0.0.1:{port}"}
 
@@ -293,6 +296,7 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
             current["server"].should_exit = True
             current["thread"].join(timeout=5)
             state["replay"] = None
+            state["replay_bundle"] = None
         return {"stopped": stopped}
 
     @app.post("/api/bundles/import")
