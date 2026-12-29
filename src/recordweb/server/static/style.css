@@ -67,7 +67,11 @@ h2{font-size:1rem;margin:0 0 .6rem} h3{font-size:.9rem;margin:0 0 .5rem;color:va
 .bundle-item .delete-btn{position:absolute;top:.45rem;right:.5rem;padding:.15rem .5rem;font-size:.8rem;color:var(--muted)}
 .bundle-item .delete-btn:hover{color:var(--bad);border-color:var(--bad)}
 .bundle-item .delete-btn.danger{background:#450a12;border-color:#991b1b;color:#fecdd3}
-.bundle-item .bid{padding-right:2.2rem}
+.bundle-item .bid{padding-right:4.6rem}
+.bundle-item .rename-btn{position:absolute;top:.45rem;right:2.3rem;padding:.15rem .5rem;font-size:.8rem;color:var(--muted)}
+.bundle-item .rename-btn:hover{color:var(--accent);border-color:var(--accent)}
+.bundle-item .rename-input{width:calc(100% - 4.2rem);padding:.1rem .35rem;font-size:.85rem}
+.bundle-item .rename-ok,.bundle-item .rename-cancel{padding:.05rem .4rem;font-size:.8rem;margin-left:.25rem}
 .bundle-item:hover{border-color:var(--accent)}
 .bundle-item.active{border-color:var(--accent2);box-shadow:0 0 0 1px var(--accent2) inset}
 .bundle-item .bid{font-weight:600;word-break:break-all}

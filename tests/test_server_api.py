@@ -195,6 +195,57 @@ def test_replay_browser_start_stop_and_status(tmp_path, monkeypatch):
     assert client.get("/api/record/status").json()["browser_replay_running"] is False
 
 
+def test_rename_bundle_renames_directory(tmp_path):
+    _make_bundle(tmp_path)
+    client = TestClient(create_app(tmp_path))
+    r = client.post("/api/bundles/sess1.record/rename", json={"name": "my-trip"})
+    assert r.status_code == 200, r.text
+    assert r.json()["new_id"] == "my-trip.record"
+    assert (tmp_path / "my-trip.record").is_dir()
+    assert not (tmp_path / "sess1.record").exists()
+    ids = [b["id"] for b in client.get("/api/bundles").json()]
+    assert ids == ["my-trip.record"]
+
+
+def test_rename_bundle_suffix_and_validation(tmp_path):
+    _make_bundle(tmp_path)
+    client = TestClient(create_app(tmp_path))
+    # ".record" suffix appended/stripped sensibly, whitespace trimmed
+    r = client.post("/api/bundles/sess1.record/rename", json={"name": "  foo.record "})
+    assert r.status_code == 200 and r.json()["new_id"] == "foo.record"
+    # invalid names -> 400 (traversal, separators, empty, illegal chars)
+    for bad in ("../evil", "a/b", "a\\b", "", "  ", "bad:name", "CON"):
+        r = client.post("/api/bundles/foo.record/rename", json={"name": bad})
+        assert r.status_code == 400, (bad, r.status_code, r.text)
+    # renaming onto an existing bundle -> 409
+    _make_bundle(tmp_path, "other.record")
+    r = client.post("/api/bundles/foo.record/rename", json={"name": "other"})
+    assert r.status_code == 409
+    # missing bundle -> 404
+    r = client.post("/api/bundles/nope.record/rename", json={"name": "x"})
+    assert r.status_code == 404
+
+
+def test_rename_bundle_blocked_while_recording(tmp_path, monkeypatch):
+    _make_bundle(tmp_path)
+
+    class FakeProc:
+        pid = 999
+        def poll(self): return None
+
+    client = TestClient(create_app(tmp_path))
+    # drive the recorder state through the start endpoint seam
+    def fake_spawn(recordings_dir, bundle_id, url, cdp=False, click_mode=False):
+        (recordings_dir / bundle_id).mkdir(parents=True, exist_ok=True)
+        return FakeProc()
+    monkeypatch.setattr(server_app, "_spawn_recorder", fake_spawn)
+    r = client.post("/api/record/start", json={"url": "http://orig/"})
+    assert r.status_code == 200, r.text
+    running_id = r.json()["id"]
+    r = client.post(f"/api/bundles/{running_id}/rename", json={"name": "later"})
+    assert r.status_code == 409
+
+
 def test_delete_bundle_removes_directory(tmp_path):
     _make_bundle(tmp_path)
     client = TestClient(create_app(tmp_path))

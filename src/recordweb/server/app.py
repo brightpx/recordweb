@@ -49,6 +49,27 @@ class ReplayBrowserStart(BaseModel):
     live_assets: bool = False
 
 
+class BundleRename(BaseModel):
+    name: str = ""
+
+
+_RESERVED_BASENAMES = {"con", "prn", "aux", "nul",
+                       *(f"com{i}" for i in range(1, 10)),
+                       *(f"lpt{i}" for i in range(1, 10))}
+
+
+def _safe_new_bundle_id(name: str) -> str:
+    """Validate a user-chosen bundle name -> '<base>.record' or 400."""
+    raw = (name or "").strip()
+    base = raw[:-7] if raw.lower().endswith(".record") else raw
+    base = base.strip().rstrip(". ")
+    if not base or base.lower() in _RESERVED_BASENAMES \
+            or any(c in base for c in '<>:"/\\|?*') \
+            or any(ord(c) < 32 for c in base):
+        raise HTTPException(400, "invalid bundle name")
+    return base + ".record"
+
+
 def _spawn_recorder(recordings_dir: Path, bundle_id: str, url: str, cdp: bool = False,
                     click_mode: bool = False):
     bundle = recordings_dir / bundle_id
@@ -414,9 +435,7 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         state["browser_replay_url"] = None
         return {"stopped": True}
 
-    @app.delete("/api/bundles/{bundle_id}")
-    def delete_bundle(bundle_id: str):
-        get_bundle(bundle_id)  # 404 + .record/traversal validation
+    def _assert_bundle_not_in_use(bundle_id: str):
         rec = state.get("recorder")
         if state.get("recorder_id") == bundle_id and rec is not None and rec.poll() is None:
             raise HTTPException(409, "bundle is currently being recorded")
@@ -427,9 +446,27 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         browser_proc = browser.get("proc") if isinstance(browser, dict) else None
         if state.get("browser_replay_bundle") == bundle_id and browser_proc is not None and browser_proc.poll() is None:
             raise HTTPException(409, "bundle is currently being replayed in a browser")
+
+    @app.delete("/api/bundles/{bundle_id}")
+    def delete_bundle(bundle_id: str):
+        get_bundle(bundle_id)  # 404 + .record/traversal validation
+        _assert_bundle_not_in_use(bundle_id)
         import shutil
         shutil.rmtree(recordings / bundle_id)
         return {"deleted": True, "id": bundle_id}
+
+    @app.post("/api/bundles/{bundle_id}/rename")
+    def rename_bundle(bundle_id: str, body: BundleRename):
+        get_bundle(bundle_id)  # 404 + .record/traversal validation
+        new_id = _safe_new_bundle_id(body.name)
+        if new_id == bundle_id:
+            return {"id": bundle_id, "new_id": new_id}
+        _assert_bundle_not_in_use(bundle_id)
+        target = recordings / new_id
+        if target.exists():
+            raise HTTPException(409, "a bundle with that name already exists")
+        (recordings / bundle_id).rename(target)
+        return {"id": bundle_id, "new_id": new_id}
 
     @app.post("/api/bundles/import")
     async def import_zip(file: UploadFile = File(...)):

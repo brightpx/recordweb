@@ -138,10 +138,65 @@ async function loadBundles() {
           delBtn.textContent = "🗑"; delBtn.classList.remove("danger");
         }
       };
+      // Per-card rename (inline edit of the bundle id in place).
+      const renBtn = document.createElement("button");
+      renBtn.className = "btn ghost rename-btn"; renBtn.textContent = "✎";
+      renBtn.title = "เปลี่ยนชื่อบันเดิลนี้";
+      renBtn.onclick = (ev) => { ev.stopPropagation(); startInlineRename(li, b, renBtn, delBtn); };
+      li.append(renBtn);
       li.append(delBtn);
       ul.append(li);
     });
   } finally { setBusy(btn, false); }
+}
+
+function startInlineRename(li, b, renBtn, delBtn) {
+  const bidEl = li.querySelector(".bid");
+  if (!bidEl || bidEl.querySelector("input")) return;
+  const original = b.id;
+  const input = document.createElement("input");
+  input.className = "input rename-input";
+  input.value = original.replace(/\.record$/, "");
+  const okBtn = document.createElement("button");
+  okBtn.className = "btn ghost rename-ok"; okBtn.textContent = "✓"; okBtn.title = "บันทึกชื่อใหม่";
+  const cancelBtn = document.createElement("button");
+  cancelBtn.className = "btn ghost rename-cancel"; cancelBtn.textContent = "✕"; cancelBtn.title = "ยกเลิก";
+  bidEl.textContent = "";
+  bidEl.append(input, okBtn, cancelBtn);
+  renBtn.disabled = true; delBtn.disabled = true;
+  const restore = () => {
+    bidEl.textContent = original;
+    renBtn.disabled = false; delBtn.disabled = false;
+  };
+  cancelBtn.onclick = (ev) => { ev.stopPropagation(); restore(); };
+  const confirm = async () => {
+    const name = input.value.trim();
+    if (!name) { toast("ใส่ชื่อใหม่ก่อน"); input.focus(); return; }
+    if (name === original.replace(/\.record$/, "")) { restore(); return; }
+    setBusy(okBtn, true);
+    try {
+      const r = await apiFetch(`/api/bundles/${encodeURIComponent(b.id)}/rename`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      });
+      if (!r.ok) { toast("เปลี่ยนชื่อไม่สำเร็จ: " + (await r.text())); return; }
+      const d = await r.json().catch(() => ({}));
+      if (current === b.id) {
+        current = d.new_id || b.id;
+        $("#detail-title").textContent = current;
+      }
+      toast(`เปลี่ยนชื่อเป็น ${d.new_id || name} แล้ว`);
+      loadBundles();
+    } finally { setBusy(okBtn, false); }
+  };
+  okBtn.onclick = (ev) => { ev.stopPropagation(); confirm(); };
+  input.onclick = (ev) => ev.stopPropagation();
+  input.onkeydown = (ev) => {
+    ev.stopPropagation();
+    if (ev.key === "Enter") confirm();
+    else if (ev.key === "Escape") restore();
+  };
+  input.focus(); input.select();
 }
 
 async function openBundle(id) {
