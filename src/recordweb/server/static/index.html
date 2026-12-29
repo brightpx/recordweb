@@ -22,18 +22,22 @@
       <h2>บันทึก session ใหม่</h2>
       <label class="field-label" for="url">URL เริ่มต้น</label>
       <input id="url" class="input" placeholder="https://เว็บจองบัตร…">
-      <label class="check" title="ใช้ Chrome ปกติที่เปิดด้วย recordweb chrome แทนเบราว์เซอร์อัตโนมัติ">
-        <input type="checkbox" id="cdp"> ใช้ Chrome ปกติของผม (CDP)
-      </label>
+      <label class="field-label" for="record-mode">โหมดบันทึก</label>
+      <select id="record-mode" class="input select">
+        <option value="playwright">เบราว์เซอร์ที่แอพเปิดเอง (Playwright)</option>
+        <option value="cdp">Chrome ปกติของผม (CDP)</option>
+        <option value="mitm">MITM + Chrome ปกติ (recordweb mitm)</option>
+      </select>
       <label class="check" title="จดการคลิกเมาส์/การพิมพ์ไว้ใน clicks.jsonl เพื่อเล่นกลับและทำ loadtest">
         <input type="checkbox" id="click-mode"> โหมดคลิกเมาส์ (จดการคลิกไว้เล่นซ้ำ)
       </label>
       <p class="hint" id="cdp-hint" hidden>เปิด Chrome ก่อนด้วย <code>recordweb chrome</code> แล้วกลับมากดบันทึก — หน้าต่างนั้นจะไม่ถูกปิด</p>
+      <p class="hint" id="mitm-hint" hidden>เปิด Chrome ผ่านพร็อกซี MITM ให้เอง — ต้องติดตั้ง CA ของ mitmproxy ในเครื่องก่อน (ดู README หัวข้อ MITM) เว็บ HTTPS ถึงจะบันทึกได้</p>
       <div class="row">
         <button id="start" class="btn primary">● เริ่มบันทึก</button>
         <button id="stop" class="btn danger" disabled>■ หยุด</button>
       </div>
-      <p class="hint">โหมดอัตโนมัติบางเว็บจะบล็อก — ถ้าเจอให้ใช้โหมด CDP หรือ MITM (<code>recordweb mitm</code>)</p>
+      <p class="hint">โหมดอัตโนมัติบางเว็บจะบล็อก — ถ้าเจอให้ลองโหมด MITM หรือ CDP</p>
     </section>
 
     <section class="panel grow">

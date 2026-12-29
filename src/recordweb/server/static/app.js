@@ -463,15 +463,21 @@ async function pollStatus() {
   } catch (_) { /* server down: keep UI as-is */ }
 }
 
-$("#cdp").addEventListener("change", (e) => { $("#cdp-hint").hidden = !e.target.checked; });
+function syncRecordModeHints() {
+  const m = $("#record-mode").value;
+  $("#cdp-hint").hidden = m !== "cdp";
+  $("#mitm-hint").hidden = m !== "mitm";
+}
+$("#record-mode").addEventListener("change", syncRecordModeHints);
+syncRecordModeHints();
 $("#start").onclick = async () => {
   const url = $("#url").value.trim();
-  const cdp = $("#cdp").checked;
-  if (!url && !cdp) { toast("ใส่ URL ก่อน หรือติ๊กใช้ Chrome ปกติ (CDP)"); return; }
+  const mode = $("#record-mode").value;
+  if (!url && mode !== "cdp") { toast("ใส่ URL ก่อน หรือเลือกโหมด CDP"); return; }
   const btn = $("#start");
   setBusy(btn, true, "กำลังเริ่ม…");
   try {
-    const r = await apiFetch("/api/record/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url, cdp, click_mode: $("#click-mode").checked }) });
+    const r = await apiFetch("/api/record/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url, mode, click_mode: $("#click-mode").checked }) });
     const d = await r.json().catch(() => ({}));
     if (!r.ok) { toast("เริ่มบันทึกไม่สำเร็จ: " + JSON.stringify(d)); return; }
     toast(`กำลังบันทึก ${d.id} — ทำ flow ในหน้าต่างเบราว์เซอร์`);

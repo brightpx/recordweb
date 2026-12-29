@@ -30,6 +30,7 @@ class RecordStart(BaseModel):
     url: str = ""
     headed: bool = True
     cdp: bool = False
+    mode: str = "playwright"  # playwright | cdp | mitm
     click_mode: bool = False
 
 
@@ -252,13 +253,23 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
 
     @app.post("/api/record/start")
     def record_start(body: RecordStart):
+        mode = "cdp" if body.cdp else body.mode
+        if mode not in ("mitm", "cdp", "playwright"):
+            raise HTTPException(400, f"unknown record mode {mode}")
         proc = state.get("recorder")
         if proc is not None and proc.poll() is None:
             raise HTTPException(409, "a recording is already running")
         bundle_id = "sess-" + datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6] + ".record"
-        state["recorder"] = _spawn_recorder(recordings, bundle_id, body.url, body.cdp, body.click_mode)
+        if mode == "mitm":
+            # New bundle via mitmproxy + normal Chrome (mitm-chrome creates
+            # the bundle dir itself; same spawn as resume-into-existing).
+            state["recorder"] = _spawn_mitm_chrome(recordings, bundle_id, body.url, body.click_mode)
+        else:
+            state["recorder"] = _spawn_recorder(recordings, bundle_id, body.url,
+                                                 mode == "cdp", body.click_mode)
         state["recorder_id"] = bundle_id
-        return {"id": bundle_id, "pid": getattr(state["recorder"], "pid", None)}
+        return {"id": bundle_id, "mode": mode,
+                "pid": getattr(state["recorder"], "pid", None)}
 
     @app.post("/api/record/stop")
     def record_stop():

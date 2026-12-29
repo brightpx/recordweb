@@ -82,6 +82,35 @@ def test_record_start_stop_with_spawn_seam(tmp_path, monkeypatch):
     assert (tmp_path / bundle_id / "STOP").exists()
 
 
+def test_record_start_mitm_mode_spawns_mitm_chrome(tmp_path, monkeypatch):
+    seen = {}
+
+    class FakeProc:
+        pid = 777
+        def poll(self): return None
+        def wait(self, timeout=None): return 0
+
+    def fake_spawn_mitm(recordings_dir, bundle_id, url, click_mode=False):
+        seen["call"] = (bundle_id, url, click_mode)
+        return FakeProc()
+
+    monkeypatch.setattr(server_app, "_spawn_mitm_chrome", fake_spawn_mitm)
+    client = TestClient(create_app(tmp_path))
+    r = client.post("/api/record/start",
+                    json={"url": "https://example.com/", "mode": "mitm", "click_mode": True})
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["mode"] == "mitm"
+    assert seen["call"] == (data["id"], "https://example.com/", True)
+    assert client.get("/api/record/status").json()["running"] is True
+
+
+def test_record_start_unknown_mode_400(tmp_path):
+    client = TestClient(create_app(tmp_path))
+    r = client.post("/api/record/start", json={"url": "https://example.com/", "mode": "bogus"})
+    assert r.status_code == 400
+
+
 def test_import_zip_bundle(tmp_path):
     src = _make_bundle(tmp_path / "src")
     buf = io.BytesIO()
