@@ -64,6 +64,16 @@ h2{font-size:1rem;margin:0 0 .6rem} h3{font-size:.9rem;margin:0 0 .5rem;color:va
 .tab-panel{animation:fadeUp .25s cubic-bezier(.2,.7,.3,1) both}
 textarea.input{font-family:inherit;resize:vertical}
 #agent-log{height:min(58vh,620px);overflow:auto;font-size:.8rem;line-height:1.55;background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:.6rem .7rem;white-space:pre-wrap;word-break:break-word}
+.agent-result{border:1px solid var(--border);background:var(--bg2);border-radius:10px;padding:.7rem .8rem;margin:.5rem 0;font-size:.88rem;line-height:1.55;word-break:break-word}
+.agent-result-head{font-weight:700;color:var(--accent2);margin-bottom:.4rem}
+.agent-result h3,.agent-result h4,.agent-result h5,.agent-result h6{margin:.5rem 0 .25rem}
+.agent-result p{margin:.3rem 0}
+.agent-result ul{margin:.3rem 0;padding-left:1.2rem}
+.agent-result a{color:var(--accent2);word-break:break-all}
+.agent-result code{background:rgba(255,255,255,.08);padding:.05rem .3rem;border-radius:4px}
+.agent-table{border-collapse:collapse;margin:.4rem 0;font-size:.82rem}
+.agent-table td{border:1px solid var(--border);padding:.25rem .45rem;vertical-align:top}
+.agent-table tr:first-child td{font-weight:700}
 .btn{background:var(--panel2);color:var(--text);border:1px solid var(--border2);border-radius:8px;
   padding:.45rem .8rem;cursor:pointer;text-decoration:none;font-size:.88rem;display:inline-block}
 .btn:hover{border-color:var(--accent)}

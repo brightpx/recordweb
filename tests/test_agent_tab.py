@@ -218,6 +218,14 @@ def test_ensure_utf8_stdio_reconfigures_streams():
     assert calls == [("utf-8", "replace"), ("utf-8", "replace")]
 
 
+def test_summarize_result_one_line():
+    from recordweb.agent.runner import _summarize_result
+    s = _summarize_result({"successful": True, "steps": 4,
+                           "final_result": "บรรทัดที่หนึ่ง\nบรรทัดที่สอง £13.99"})
+    assert "successful=True" in s and "steps=4" in s
+    assert "\n" not in s and "บรรทัดที่หนึ่ง บรรทัดที่สอง" in s
+
+
 def test_build_llm_missing_key_raises(monkeypatch):
     from recordweb.agent.runner import AgentError, build_llm
     for k in ("RW_LLM_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY"):

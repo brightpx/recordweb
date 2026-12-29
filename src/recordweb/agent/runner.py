@@ -282,8 +282,16 @@ def main(argv=None) -> int:
         code = 1
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(json.dumps(result, ensure_ascii=False))
+    print(_summarize_result(result))
     return code
+
+
+def _summarize_result(result: dict) -> str:
+    """One-line log summary (full JSON lives in --out, not the log)."""
+    text = str(result.get("final_result") or result.get("error") or "")
+    text = " ".join(text.split())[:160]
+    return (f"RESULT successful={result.get('successful')} "
+            f"steps={result.get('steps')} final={text!r}")
 
 
 if __name__ == "__main__":

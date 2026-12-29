@@ -5,7 +5,7 @@ let replayInfo = null; // {bundle, url, port} synced from server status
 let browserReplayInfo = null; // {bundle, url} HTML web replay, synced from server status
 let recordingRunning = false; // synced from server status; drives resume/stop button
 let scanWasRunning = false; // for scan-finished transition (reload bundle list)
-let agentWasRunning = false, lastAgentLog = "";
+let agentWasRunning = false, lastAgentLog = "", lastAgentResultSig = "";
 
 // ── global progress + busy helpers ───────────────────────────────────
 let pendingOps = 0;
@@ -499,6 +499,81 @@ function renderInspector(e) {
 }
 
 // ── record panel ─────────────────────────────────────────────────────
+// Render an agent's final_result (markdown-ish, often with tables and
+// percent-encoded Thai URLs) into a readable card. Input is escaped
+// first — agent output is untrusted page/model text.
+function escHtml(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+function decPart(s) { try { return decodeURIComponent(s); } catch (_) { return s; } }
+function inlineMd(s) {
+  const linkHtml = (txt, url) => {
+    const href = url.replace(/&amp;/g, "&");
+    let label = decPart(txt.replace(/&amp;/g, "&"));
+    if (/^https?:\/\//.test(label)) {
+      try { const u = new URL(label); label = u.hostname + decPart(u.pathname); } catch (_) {}
+    }
+    if (label.length > 70) label = label.slice(0, 70) + "…";
+    return `<a href="${href}" target="_blank" rel="noopener noreferrer">${escHtml(label)}</a>`;
+  };
+  let t = escHtml(s);
+  // Stash markdown links first so the bare-URL pass cannot re-match
+  // the hrefs we just generated (which would nest anchors).
+  const stash = [];
+  t = t.replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, (m, txt, url) => {
+    stash.push(linkHtml(txt, url));
+    return `\u0001${stash.length - 1}\u0002`;
+  });
+  t = t.replace(/(https?:\/\/[^\s<]+)/g, (m, u) => linkHtml(u, u));
+  t = t.replace(/\u0001(\d+)\u0002/g, (m, i) => stash[Number(i)]);
+  t = t.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  t = t.replace(/`([^`]+)`/g, "<code>$1</code>");
+  return t;
+}
+function renderAgentResult(res) {
+  const el = $("#agent-result");
+  if (!el || !res) return;
+  const md = String(res.final_result || res.error || "").replace(/<br\s*\/?>/gi, "\n");
+  const lines = md.split(/\r?\n/);
+  let html = "", inTable = false, inList = false;
+  const closeTable = () => { if (inTable) { html += "</tbody></table>"; inTable = false; } };
+  const closeList = () => { if (inList) { html += "</ul>"; inList = false; } };
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (line.includes("-") && /^(\|?[\s:|-]+\|?)$/.test(line)) continue;
+    if (line.startsWith("|") && line.endsWith("|") && line.length > 2) {
+      closeList();
+      const cells = line.slice(1, -1).split("|").map(c => c.trim());
+      if (!inTable) { html += '<table class="agent-table"><tbody>'; inTable = true; }
+      html += "<tr>" + cells.map(c => `<td>${inlineMd(c)}</td>`).join("") + "</tr>";
+      continue;
+    }
+    closeTable();
+    const h = line.match(/^(#{1,4})\s+(.*)$/);
+    if (h) {
+      closeList();
+      const lvl = Math.min(h[1].length + 2, 6);
+      html += `<h${lvl}>${inlineMd(h[2])}</h${lvl}>`;
+      continue;
+    }
+    const li = line.match(/^[-*•]\s+(.*)$/) || line.match(/^\d+[.)]\s+(.*)$/);
+    if (li) {
+      if (!inList) { html += "<ul>"; inList = true; }
+      html += `<li>${inlineMd(li[1])}</li>`;
+      continue;
+    }
+    closeList();
+    if (line) html += `<p>${inlineMd(line)}</p>`;
+  }
+  closeTable(); closeList();
+  const head = res.error
+    ? `✗ ไม่สำเร็จ: ${escHtml(String(res.error).slice(0, 160))}`
+    : (res.successful ? "✓ สำเร็จ" : "เสร็จสิ้น (agent ตัดสินว่าไม่สำเร็จ)");
+  el.innerHTML = `<div class="agent-result-head">${head}${res.steps ? ` · ${res.steps} ขั้น` : ""}</div>` + html;
+  el.hidden = false;
+}
+
 async function pollStatus() {
   try {
     const s = await (await fetch("/api/record/status")).json();
@@ -562,6 +637,17 @@ async function pollStatus() {
         agentLogEl.textContent = tail;
         agentLogEl.scrollTop = agentLogEl.scrollHeight;
         lastAgentLog = tail;
+      }
+      const ares = s.agent_result;
+      const sig = ares ? `${s.agent_id || ""}|${ares.steps || 0}|${(ares.final_result || "").length}|${ares.error || ""}` : "";
+      if (ares && sig !== lastAgentResultSig) {
+        renderAgentResult(ares);
+        lastAgentResultSig = sig;
+      }
+      if (!ares && lastAgentResultSig) {
+        const rel = $("#agent-result");
+        if (rel) rel.hidden = true;
+        lastAgentResultSig = "";
       }
       agentWasRunning = !!s.agent_running;
     }
