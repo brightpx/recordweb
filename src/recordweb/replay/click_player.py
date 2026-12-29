@@ -5,6 +5,7 @@ real website: steps are located selector-first (id/css/text), falling
 back to recorded coordinates scaled by viewport. A visible cursor ring
 follows the mouse so a human watching sees every move/click.
 """
+import math
 import re
 import time
 from dataclasses import dataclass
@@ -20,6 +21,35 @@ class StepResult:
     ok: bool
     ms: float
     error: str = ""
+
+
+def _scale_point(point: dict, recorded_vp: dict, current_vp: dict):
+    """Scale a recorded point to the replay viewport by WIDTH ratio only.
+    Page layout is anchored at the top and flows by width; scaling y by
+    viewport-height ratio overshoots targets on taller replay windows."""
+    x = float(point.get("x", 0) or 0)
+    y = float(point.get("y", 0) or 0)
+    recorded_w = (recorded_vp or {}).get("w")
+    current_w = (current_vp or {}).get("width")
+    if recorded_w and current_w:
+        ratio = current_w / recorded_w
+        x *= ratio
+        y *= ratio
+    return x, y
+
+
+def _use_locator_center(has_strong_selector: bool, loc_center, scaled_point) -> bool:
+    """Prefer the located element's center only when the selector is
+    strong (id/text) or the element is near the recorded point. Generic
+    selectors (div chains with no id/text) match many elements — the
+    first match is often the wrong one, so recorded coordinates win."""
+    if loc_center is None:
+        return False
+    if has_strong_selector:
+        return True
+    dx = loc_center[0] - scaled_point[0]
+    dy = loc_center[1] - scaled_point[1]
+    return math.hypot(dx, dy) <= 100
 
 
 class ClickPlayer:
@@ -59,15 +89,8 @@ class ClickPlayer:
 
     # ── targeting ────────────────────────────────────────────────────
     def _scaled_point(self, click: dict):
-        point = click.get("point") or {}
-        x, y = float(point.get("x", 0) or 0), float(point.get("y", 0) or 0)
-        recorded_vp = click.get("viewport") or {}
-        current = self.page.viewport_size or {}
-        if recorded_vp.get("w") and current.get("width"):
-            x *= current["width"] / recorded_vp["w"]
-        if recorded_vp.get("h") and current.get("height"):
-            y *= current["height"] / recorded_vp["h"]
-        return x, y
+        return _scale_point(click.get("point") or {}, click.get("viewport") or {},
+                            self.page.viewport_size or {})
 
     def _find(self, selector: dict):
         if not selector:
@@ -94,16 +117,22 @@ class ClickPlayer:
         return None
 
     def _target_point(self, click: dict):
-        loc = self._find(click.get("selector") or {})
+        scaled = self._scaled_point(click)
+        selector = click.get("selector") or {}
+        loc = self._find(selector)
         if loc is not None:
             try:
                 box = loc.bounding_box()
                 if box:
-                    return loc, (box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                    center = (box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                    strong = bool(selector.get("id") or selector.get("text"))
+                    if _use_locator_center(strong, center, scaled):
+                        return loc, center
+                    return loc, scaled
             except Exception:
                 pass
-            return loc, self._scaled_point(click)
-        return None, self._scaled_point(click)
+            return loc, scaled
+        return None, scaled
 
     # ── playback ─────────────────────────────────────────────────────
     def play(self) -> list[StepResult]:

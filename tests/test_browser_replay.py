@@ -316,6 +316,25 @@ def test_live_images_fallback_continues_unmatched_image(monkeypatch):
     assert calls == ["continue", "abort"]
 
 
+def test_use_locator_center_preference():
+    from recordweb.replay.click_player import _use_locator_center
+    # strong selector (id/text): trust the located element even if far
+    assert _use_locator_center(True, (900, 900), (100, 100)) is True
+    # generic selector near recorded point: trust it
+    assert _use_locator_center(False, (120, 110), (100, 100)) is True
+    # generic selector far from recorded point: likely wrong element -> coords win
+    assert _use_locator_center(False, (900, 900), (100, 100)) is False
+    assert _use_locator_center(False, None, (100, 100)) is False
+
+
+def test_scaled_point_uses_width_ratio_for_both_axes():
+    from recordweb.replay.click_player import _scale_point
+    # Recorded at 1264x805, replayed at 1280x900: layout is top-anchored,
+    # so y must NOT scale by viewport height (that overshoots targets).
+    x, y = _scale_point({"x": 493, "y": 390}, {"w": 1264, "h": 805}, {"width": 1280, "height": 900})
+    assert abs(x - 499) <= 1 and abs(y - 395) <= 1
+
+
 def test_browser_replay_clickable_fixture_flow(base_url, tmp_path):
     """Record the fixture with the real recorder, then open the recorded
     page in a fresh browser and click through login/seats/order — all
