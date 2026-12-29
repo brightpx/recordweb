@@ -54,14 +54,8 @@ async function loadBundles() {
     li.querySelector(".bid").textContent = b.id;
     li.querySelector(".bmeta").textContent = `${when} · ${b.stats.entries ?? "?"} entries · ${b.start_url || ""}`;
     li.onclick = () => openBundle(b.id);
-    const resumeBtn = document.createElement("button");
-    resumeBtn.className = "btn ghost"; resumeBtn.textContent = "▶ บันทึกต่อ";
-    resumeBtn.title = "บันทึกต่อใน bundle นี้ด้วย MITM + Chrome ปกติ";
-    resumeBtn.onclick = (ev) => {
-      ev.stopPropagation();
-      openBundle(b.id).then(() => resumeRecording(b.id, "mitm"));
-    };
-    li.append(resumeBtn);
+    // No per-card resume button here: the detail view already has the
+    // resume bar (with mode selector) — one clear place for it.
     ul.append(li);
   }
 }
