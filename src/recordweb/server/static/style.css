@@ -63,7 +63,10 @@ h2{font-size:1rem;margin:0 0 .6rem} h3{font-size:.9rem;margin:0 0 .5rem;color:va
 .tab-btn.active{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
 .tab-panel{animation:fadeUp .25s cubic-bezier(.2,.7,.3,1) both}
 textarea.input{font-family:inherit;resize:vertical}
-#agent-log{max-height:190px;overflow:auto;font-size:.72rem;line-height:1.45;background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:.5rem .6rem;white-space:pre-wrap;word-break:break-word}
+#agent-log{height:min(58vh,620px);overflow:auto;font-size:.8rem;line-height:1.55;background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:.6rem .7rem;white-space:pre-wrap;word-break:break-word}
+body.agent-wide .layout{grid-template-columns:minmax(520px,44vw) 1fr}
+body.agent-wide .sidebar{max-height:calc(100vh - 84px);overflow-y:auto}
+@media(max-width:1100px){body.agent-wide .layout{grid-template-columns:1fr}}
 .btn{background:var(--panel2);color:var(--text);border:1px solid var(--border2);border-radius:8px;
   padding:.45rem .8rem;cursor:pointer;text-decoration:none;font-size:.88rem;display:inline-block}
 .btn:hover{border-color:var(--accent)}
