@@ -283,6 +283,9 @@ def default_start_url(bundle: Bundle) -> str:
             sniff = (((resp.get("content") or {}).get("text")) or "").encode()[:512].lstrip().lower()
         if "html" in mime or sniff.startswith(b"<!doctype") or sniff.startswith(b"<html"):
             url = (e.get("request") or {}).get("url", "")
+            last_segment = urlsplit(url).path.rstrip("/").rsplit("/", 1)[-1]
+            if "." in last_segment:
+                continue  # files like /inner.html, downloads — not app pages
             depth = len([s for s in urlsplit(url).path.split("/") if s])
             html_entries.append((depth, e.get("seq", 0), url))
     if html_entries:

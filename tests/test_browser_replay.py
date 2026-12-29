@@ -131,6 +131,12 @@ def test_serve_localhost_strips_recorded_cors_headers(tmp_path):
 
 def test_default_start_url_picks_real_html_document(tmp_path):
     w = BundleWriter(tmp_path / "doc.record", meta={})
+    # A shallow third-party iframe document must not win over real pages
+    w.append_entry({"id": "0", "seq": 0, "startedDateTime": "t",
+                    "request": {"method": "GET", "url": "https://js.stripe.com/inner.html", "headers": []},
+                    "response": {"status": 200, "headers": [{"name": "Content-Type", "value": "text/html"}],
+                                 "content": {"mimeType": "text/html"}},
+                    "resourceType": ""}, resp_body=b"<!DOCTYPE html><html>stripe iframe</html>")
     w.append_entry({"id": "1", "seq": 1, "startedDateTime": "t",
                     "request": {"method": "GET", "url": "https://www.popmart.com/en-TH/user/login", "headers": []},
                     "response": {"status": 200, "headers": [{"name": "Content-Type", "value": "text/x-component"}],
