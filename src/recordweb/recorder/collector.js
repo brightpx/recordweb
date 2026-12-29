@@ -12,7 +12,11 @@
                       viewport: { w: window.innerWidth, h: window.innerHeight }, ...obj };
     try {
       if (opts.transport === "beacon") {
-        fetch("http://recordweb.invalid/clicks", {
+        // https (not http): HTTPS pages block http fetches as mixed
+        // content. The MITM proxy terminates TLS for this host with its
+        // own CA (installed in the recorded browser) and the addon
+        // intercepts the request before anything leaves the machine.
+        fetch("https://recordweb.invalid/clicks", {
           method: "POST", body: JSON.stringify(payload), keepalive: true,
         }).catch(() => {});
       } else {
