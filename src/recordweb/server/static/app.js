@@ -107,12 +107,17 @@ async function loadBundles() {
   setBusy(btn, true);
   try {
     const list = await (await apiFetch("/api/bundles")).json();
+    const filterMode = ($("#bundle-filter") || {}).value || "all";
+    const shown = list.filter(b => filterMode === "all" ? true
+      : filterMode === "scan" ? b.id.startsWith("scan-") : !b.id.startsWith("scan-"));
     ul.innerHTML = "";
-    if (!list.length) {
-      ul.innerHTML = '<li class="muted">ยังไม่มี recording — กด “เริ่มบันทึก” เพื่อสร้างอันแรก</li>';
+    if (!shown.length) {
+      ul.innerHTML = list.length
+        ? '<li class="muted">ไม่มีรายการในกลุ่มนี้</li>'
+        : '<li class="muted">ยังไม่มี recording — กด “เริ่มบันทึก” เพื่อสร้างอันแรก</li>';
       return;
     }
-    list.forEach((b, idx) => {
+    shown.forEach((b, idx) => {
       const li = document.createElement("li");
       li.className = "bundle-item" + (b.id === current ? " active" : "");
       li.style.animationDelay = `${idx * 45}ms`;
@@ -788,6 +793,17 @@ $("#agent-stop").onclick = async () => {
     toast("หยุด agent แล้ว");
   } finally { setBusy(btn, false); pollStatus(); }
 };
+const bundleFilterSel = $("#bundle-filter");
+if (bundleFilterSel) {
+  try {
+    const savedFilter = localStorage.getItem("rw-bundle-filter");
+    if (savedFilter) bundleFilterSel.value = savedFilter;
+  } catch (_) {}
+  bundleFilterSel.addEventListener("change", () => {
+    try { localStorage.setItem("rw-bundle-filter", bundleFilterSel.value); } catch (_) {}
+    loadBundles();
+  });
+}
 $("#refresh").onclick = loadBundles;
 $("#import-file").addEventListener("change", async (e) => {
   const f = e.target.files[0]; if (!f) return;

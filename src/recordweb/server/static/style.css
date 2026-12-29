@@ -53,6 +53,7 @@ h2{font-size:1rem;margin:0 0 .6rem} h3{font-size:.9rem;margin:0 0 .5rem;color:va
 .row{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}
 .row.small{font-size:.85rem}
 .scan-nums .input{width:5rem;margin-left:.3rem}
+.bundle-filter{width:auto;padding:.15rem .4rem;font-size:.82rem}
 .howto{font-size:.8rem;color:var(--muted);background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:.5rem .65rem;margin:.4rem 0 .6rem;line-height:1.5}
 .howto ol{margin:0;padding-left:1.1rem}
 .howto li{margin:.1rem 0}

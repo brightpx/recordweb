@@ -28,6 +28,11 @@
       <div class="panel-head">
         <h2>Recordings</h2>
         <div class="row small">
+          <select id="bundle-filter" class="input select bundle-filter" title="กรองรายการตามที่มา">
+            <option value="all">ทั้งหมด</option>
+            <option value="record">บันทึกเอง</option>
+            <option value="scan">จากสแกน</option>
+          </select>
           <button id="refresh" class="btn ghost" title="โหลดรายรายการใหม่">⟳</button>
           <label class="btn ghost import-btn" for="import-file">นำเข้า .zip</label>
           <input type="file" id="import-file" accept=".zip" hidden>
