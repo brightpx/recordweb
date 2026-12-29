@@ -335,6 +335,17 @@ def test_scaled_point_uses_width_ratio_for_both_axes():
     assert abs(x - 499) <= 1 and abs(y - 395) <= 1
 
 
+def test_same_page_compares_path_and_query_only():
+    from recordweb.replay.click_player import _same_page
+    # localhost replay origin vs recorded real origin, same path+query
+    assert _same_page("http://127.0.0.1:8766/th/pop-now/box-set/abc?setNo=s1&boxNo=b1",
+                      "https://www.popmart.com/th/pop-now/box-set/abc?setNo=s1&boxNo=b1") is True
+    # query (box selection params) differs -> not the same page yet
+    assert _same_page("https://www.popmart.com/th/pop-now/box-set/abc",
+                      "https://www.popmart.com/th/pop-now/box-set/abc?setNo=s1") is False
+    assert _same_page("https://www.popmart.com/th/a", "https://www.popmart.com/th/b") is False
+
+
 def test_browser_replay_clickable_fixture_flow(base_url, tmp_path):
     """Record the fixture with the real recorder, then open the recorded
     page in a fresh browser and click through login/seats/order — all

@@ -9,6 +9,7 @@ import math
 import re
 import time
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 _ID_SAFE = re.compile(r"^[\w-]+$")
 _CLICK_TYPES = ("click", "input", "submit", "nav", "scroll")
@@ -36,6 +37,13 @@ def _scale_point(point: dict, recorded_vp: dict, current_vp: dict):
         x *= ratio
         y *= ratio
     return x, y
+
+
+def _same_page(url_a: str, url_b: str) -> bool:
+    """Same path+query (origin ignored: replay runs on localhost while
+    recordings carry the real origin)."""
+    pa, pb = urlsplit(url_a or ""), urlsplit(url_b or "")
+    return (pa.path or "/") == (pb.path or "/") and pa.query == pb.query
 
 
 def _use_locator_center(has_strong_selector: bool, loc_center, scaled_point) -> bool:
@@ -138,7 +146,7 @@ class ClickPlayer:
     def play(self) -> list[StepResult]:
         self.ensure_cursor()
         prev_offset = 0
-        for click in self.clicks:
+        for idx, click in enumerate(self.clicks):
             offset = int(click.get("t_offset_ms") or 0)
             delay_ms = min(max(0, offset - prev_offset) / self.speed, 2000)
             prev_offset = offset
@@ -187,6 +195,19 @@ class ClickPlayer:
                     except Exception:
                         pass
                     self.ensure_cursor()
+                    # SPA soft-navigation fallback: if the recorded next
+                    # step happened on a different page (path/query) but
+                    # the click didn't transition us there (Next.js router
+                    # state bound to the recording), hard-navigate to the
+                    # recorded next URL so playback stays on-track.
+                    if ctype in ("click", "submit") and idx + 1 < len(self.clicks):
+                        next_url = self.clicks[idx + 1].get("url") or ""
+                        if next_url and not _same_page(self.page.url, next_url):
+                            try:
+                                self.page.goto(next_url, wait_until="load", timeout=20000)
+                                self.ensure_cursor()
+                            except Exception:
+                                pass
                 self.results.append(StepResult(click.get("seq", 0), ctype, True,
                                                round((time.monotonic() - started) * 1000, 1)))
             except Exception as ex:
