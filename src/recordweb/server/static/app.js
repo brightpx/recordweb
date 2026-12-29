@@ -6,6 +6,7 @@ let browserReplayInfo = null; // {bundle, url} HTML web replay, synced from serv
 let recordingRunning = false; // synced from server status; drives resume/stop button
 let scanWasRunning = false; // for scan-finished transition (reload bundle list)
 let agentWasRunning = false, lastAgentLog = "", lastAgentResultSig = "";
+let settingsData = null, settingsModels = null, settingsModelsLoaded = false, settingsSaving = false;
 
 // ── global progress + busy helpers ───────────────────────────────────
 let pendingOps = 0;
@@ -48,12 +49,16 @@ function activateTab(name) {
     p.hidden = p.dataset.tabPanel !== name;
   });
   try { localStorage.setItem("rw-active-tab", name); } catch (_) {}
+  if (name === "settings") {
+    loadSettings();
+    loadSettingsModels();
+  }
 }
 document.querySelectorAll(".tab-btn").forEach(b =>
   b.addEventListener("click", () => activateTab(b.dataset.tab)));
 let savedTab = "record";
 try { savedTab = localStorage.getItem("rw-active-tab") || "record"; } catch (_) {}
-activateTab(["record", "scan", "agent"].includes(savedTab) ? savedTab : "record");
+activateTab(["record", "scan", "agent", "settings"].includes(savedTab) ? savedTab : "record");
 
 function classifyEntry(e) {
   const rt = (e.resourceType || "").toLowerCase();
@@ -579,6 +584,151 @@ function renderAgentResult(res) {
   el.hidden = false;
 }
 
+// ── settings tab: OpenCode Go model presets ──────────────────────────
+function fmtPrice(v) {
+  if (v === null || v === undefined || isNaN(Number(v))) return "—";
+  const n = Number(v);
+  if (n === 0) return "ฟรี";
+  return "$" + n.toFixed(2);
+}
+function fmtContext(v) {
+  const n = Number(v || 0);
+  if (!n) return "—";
+  if (n >= 1e6) return (Math.round(n / 1e5) / 10).toString().replace(/\.0$/, "") + "M";
+  return Math.round(n / 1000) + "K";
+}
+function sourceLabel(src) {
+  return src === "settings" ? "ตั้งค่าในแท็บนี้" : src === "env" ? "จาก env" : "ค่าเริ่มต้น";
+}
+function settingsModelList() {
+  if (settingsModels && Array.isArray(settingsModels.models) && settingsModels.models.length) {
+    return settingsModels.models;
+  }
+  return (settingsData && Array.isArray(settingsData.presets)) ? settingsData.presets : [];
+}
+function renderModelCards() {
+  const grid = $("#model-presets");
+  if (!grid) return;
+  const list = settingsModelList();
+  if (!list.length) {
+    grid.innerHTML = '<p class="muted">ยังไม่มีรายการโมเดล</p>';
+    return;
+  }
+  const d = settingsData || {};
+  grid.innerHTML = "";
+  list.forEach(m => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.dataset.model = m.id;
+    const inuse = d.provider === "opencode-go" && m.id === d.effective_model;
+    const saved = d.selected_model === m.id;
+    btn.className = "model-card" + (inuse ? " inuse" : "") + (settingsSaving ? " saving" : "");
+    btn.title = "คลิกเพื่อใช้โมเดลนี้กับ AI Agent";
+    const badges = [];
+    if (m.recommended) badges.push('<span class="badge rec">แนะนำ</span>');
+    if (inuse) badges.push(`<span class="badge good">ใช้อยู่${d.effective_source === "default" ? " (ค่าเริ่มต้น)" : ""}</span>`);
+    if (saved && !inuse) badges.push('<span class="badge">บันทึกไว้</span>');
+    const pin = Number(m.price_in || 0);
+    const priceCls = pin >= 1 ? "price expensive" : "price";
+    btn.innerHTML =
+      `<div class="model-head"><span class="model-radio"></span>` +
+      `<span class="model-name">${esc(m.name || m.id)}</span>` +
+      `<span class="model-id">${esc(m.id)}</span>${badges.join("")}</div>` +
+      `<div class="model-desc">${esc(m.description || "")}</div>` +
+      `<div class="model-meta"><span class="${priceCls}">เข้า ${fmtPrice(m.price_in)} · ออก ${fmtPrice(m.price_out)} / 1M</span>` +
+      `<span>context ${fmtContext(m.context)}</span><span>ดูภาพได้</span></div>`;
+    grid.appendChild(btn);
+  });
+}
+function renderSettings() {
+  const d = settingsData;
+  if (!d) return;
+  const provEl = $("#settings-provider"), effEl = $("#settings-effective"),
+        srcEl = $("#settings-source"), noteEl = $("#settings-note"),
+        resetEl = $("#settings-reset");
+  if (provEl) provEl.textContent = d.provider || "—";
+  if (effEl) effEl.textContent = d.effective_model || "—";
+  if (srcEl) {
+    srcEl.textContent = sourceLabel(d.effective_source);
+    srcEl.className = "badge " + (d.effective_source === "settings" ? "good" : d.effective_source === "env" ? "rec" : "");
+  }
+  const notes = [];
+  if (d.provider !== "opencode-go") {
+    notes.push(`เซิร์ฟเวอร์ตอนนี้ใช้ provider "${d.provider}" — preset นี้จะยังไม่มีผลจนรันด้วย RW_AGENT_PROVIDER=opencode-go`);
+  }
+  if (noteEl) noteEl.textContent = notes.join(" · ");
+  if (resetEl) resetEl.disabled = !d.selected_model || settingsSaving;
+  const hintEl = $("#settings-hint");
+  if (hintEl) hintEl.textContent = "ราคาเป็น USD ต่อ 1M token · เลือก preset แล้วใช้กับ AI Agent งานถัดไปทันที ไม่ต้อง restart";
+  const mh = $("#agent-model-hint");
+  if (mh && d.effective_model) mh.textContent = `โมเดล: ${d.effective_model} · เปลี่ยนได้ในแท็บ “ตั้งค่า”`;
+  renderModelCards();
+}
+async function loadSettings() {
+  try {
+    const r = await apiFetch("/api/settings");
+    if (!r.ok) return;
+    settingsData = await r.json();
+    renderSettings();
+  } catch (_) {}
+}
+async function loadSettingsModels(force = false) {
+  if (settingsModelsLoaded && !force) return;
+  const grid = $("#model-presets");
+  if (grid && !grid.querySelector(".model-card")) {
+    grid.innerHTML = Array.from({ length: 6 }, () =>
+      '<div class="skeleton" style="height:112px;border-radius:10px"></div>').join("");
+  }
+  const btn = $("#settings-refresh");
+  if (force && btn) setBusy(btn, true, "กำลังดึง…");
+  try {
+    const r = await apiFetch("/api/settings/models" + (force ? "?refresh=1" : ""));
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    settingsModels = await r.json();
+    settingsModelsLoaded = true;
+    const srcEl = $("#settings-models-source");
+    if (srcEl) {
+      srcEl.textContent = settingsModels.source === "live"
+        ? "รายการสดจาก OpenCode Go"
+        : "รายการ preset ในตัว (ดึงจากเน็ตไม่ได้)";
+      srcEl.title = settingsModels.error || "";
+    }
+    renderModelCards();
+  } catch (_) {
+    const srcEl = $("#settings-models-source");
+    if (srcEl) srcEl.textContent = "โหลดรายการโมเดลไม่สำเร็จ";
+    if (!settingsData) await loadSettings();
+    renderModelCards();
+    if (force) toast("ดึงรายการโมเดลไม่สำเร็จ");
+  } finally {
+    if (force && btn) setBusy(btn, false);
+  }
+}
+async function saveModel(model) {
+  if (settingsSaving) return;
+  settingsSaving = true;
+  renderModelCards();
+  if ($("#settings-reset")) $("#settings-reset").disabled = true;
+  try {
+    const r = await apiFetch("/api/settings", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: model || "" }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { toast("บันทึกไม่สำเร็จ: " + (d.detail || r.status)); return; }
+    settingsData = d;
+    if (settingsModels && Array.isArray(settingsModels.models)) {
+      settingsData.presets = settingsModels.models;
+    }
+    toast(model ? `ใช้โมเดล ${model} กับงานถัดไปแล้ว` : "รีเซ็ตเป็นค่าเริ่มต้นของเซิร์ฟเวอร์แล้ว");
+  } catch (err) {
+    toast("บันทึกไม่สำเร็จ: " + err);
+  } finally {
+    settingsSaving = false;
+    renderSettings();
+  }
+}
+
 async function pollStatus() {
   try {
     const s = await (await fetch("/api/record/status")).json();
@@ -635,6 +785,10 @@ async function pollStatus() {
             ? `งานล่าสุดไม่สำเร็จ: ${String(s.agent_result.error).slice(0, 120)}`
             : `งานล่าสุดเสร็จ: ${String(s.agent_result.final_result || "ไม่มีข้อความสรุป").slice(0, 120)}`;
         }
+      }
+      const modelHint = $("#agent-model-hint");
+      if (modelHint && s.agent_model) {
+        modelHint.textContent = `โมเดล: ${s.agent_model} · เปลี่ยนได้ในแท็บ “ตั้งค่า”`;
       }
       const tail = s.agent_log_tail || "";
       if (agentLogEl && tail && tail !== lastAgentLog) {
@@ -805,6 +959,18 @@ if (bundleFilterSel) {
   });
 }
 $("#refresh").onclick = loadBundles;
+const modelPresetsEl = $("#model-presets");
+if (modelPresetsEl) modelPresetsEl.addEventListener("click", (e) => {
+  const card = e.target.closest(".model-card");
+  if (!card || settingsSaving) return;
+  const id = card.dataset.model;
+  if (settingsData && settingsData.selected_model === id) return;
+  saveModel(id);
+});
+const settingsRefreshBtn = $("#settings-refresh");
+if (settingsRefreshBtn) settingsRefreshBtn.onclick = () => loadSettingsModels(true);
+const settingsResetBtn = $("#settings-reset");
+if (settingsResetBtn) settingsResetBtn.onclick = () => saveModel("");
 $("#import-file").addEventListener("change", async (e) => {
   const f = e.target.files[0]; if (!f) return;
   const fd = new FormData(); fd.append("file", f);

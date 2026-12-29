@@ -58,6 +58,28 @@ h2{font-size:1rem;margin:0 0 .6rem} h3{font-size:.9rem;margin:0 0 .5rem;color:va
 .howto ol{margin:0;padding-left:1.1rem}
 .howto li{margin:.1rem 0}
 .howto b{color:var(--accent2)}
+/* ── settings tab: OpenCode Go model presets ── */
+.settings-current{background:var(--bg2);border:1px solid var(--border);border-radius:10px;padding:.65rem .8rem;display:flex;flex-direction:column;gap:.35rem}
+.settings-row{display:flex;justify-content:space-between;gap:1rem;flex-wrap:wrap;align-items:center}
+.settings-row b{color:var(--accent)}
+.badge{display:inline-block;padding:.05rem .45rem;border-radius:999px;border:1px solid var(--border2);background:var(--panel2);color:var(--muted);font-size:.72rem;vertical-align:middle}
+.badge.good{color:var(--good);border-color:rgba(52,211,153,.35)}
+.badge.rec{color:var(--accent2);border-color:rgba(167,139,250,.45)}
+.badge.warn{color:var(--warn);border-color:rgba(251,191,36,.4)}
+.model-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:.6rem}
+.model-card{text-align:left;background:var(--bg2);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:.65rem .75rem;cursor:pointer;display:flex;flex-direction:column;gap:.35rem;transition:border-color .15s,box-shadow .15s,transform .15s;font:inherit}
+.model-card:hover{border-color:var(--accent);transform:translateY(-1px)}
+.model-card.inuse{border-color:var(--good);box-shadow:0 0 0 1px var(--good) inset}
+.model-card.saving{opacity:.55;cursor:wait}
+.model-card .model-head{display:flex;align-items:center;gap:.4rem;flex-wrap:wrap}
+.model-card .model-radio{width:12px;height:12px;border-radius:50%;border:2px solid var(--border2);flex:0 0 auto}
+.model-card.inuse .model-radio{border-color:var(--good);background:var(--good);box-shadow:0 0 0 2px rgba(52,211,153,.2)}
+.model-card .model-name{font-weight:700}
+.model-card .model-id{color:var(--muted);font-family:ui-monospace,Consolas,monospace;font-size:.78rem}
+.model-card .model-desc{color:var(--muted);font-size:.8rem;line-height:1.45;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.model-card .model-meta{display:flex;gap:.5rem;flex-wrap:wrap;font-size:.76rem;color:var(--faint)}
+.model-card .model-meta .price{color:var(--accent);font-weight:600}
+.model-card .model-meta .price.expensive{color:var(--warn)}
 .tabs{display:flex;gap:.4rem;align-items:center;flex-wrap:wrap}
 .tab-btn{padding:.4rem .85rem;border-radius:999px;border:1px solid var(--border);background:transparent;color:var(--muted);cursor:pointer;font-size:.86rem;transition:all .15s}
 .tab-btn:hover{color:var(--accent2);border-color:var(--accent)}

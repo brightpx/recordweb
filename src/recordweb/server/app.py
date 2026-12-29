@@ -1,6 +1,8 @@
 """FastAPI app: bundle browser, recorder control, export, replay, import."""
 import copy
 import json
+import os
+import re
 import subprocess
 import sys
 import threading
@@ -16,6 +18,10 @@ from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel
 
+from recordweb.agent.presets import (
+    OPENCODE_GO_PRESETS,
+    fetch_opencode_go_models as _fetch_opencode_go_models,
+)
 from recordweb.analyzer.catalog import build_catalog
 from recordweb.analyzer.redact import redact_entry, redact_text
 from recordweb.analyzer.variables import find_variables
@@ -56,6 +62,10 @@ class AgentStart(BaseModel):
     headed: bool = True
 
 
+class SettingsUpdate(BaseModel):
+    model: str = ""
+
+
 class ReplayBrowserStart(BaseModel):
     url: str = ""
     play_clicks: bool = False
@@ -71,6 +81,51 @@ class BundleRename(BaseModel):
 _RESERVED_BASENAMES = {"con", "prn", "aux", "nul",
                        *(f"com{i}" for i in range(1, 10)),
                        *(f"lpt{i}" for i in range(1, 10))}
+
+
+_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+_GO_MODELS_TTL = 600.0
+
+
+def _settings_path(recordings: Path) -> Path:
+    return recordings / "settings.json"
+
+
+def _load_settings(recordings: Path) -> dict:
+    try:
+        data = json.loads(_settings_path(recordings).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_settings(recordings: Path, data: dict) -> None:
+    path = _settings_path(recordings)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _current_provider(env=None) -> str:
+    env = os.environ if env is None else env
+    return (env.get("RW_AGENT_PROVIDER") or "openai").strip().lower() or "openai"
+
+
+def _effective_agent_model(recordings: Path, env=None) -> tuple[str, str]:
+    """(model, source) for the next agent run. A model saved in the
+    Settings tab only applies to the opencode-go provider; it overrides
+    RW_LLM_MODEL there because the tab is the user-facing control."""
+    from recordweb.agent.runner import _DEFAULT_MODELS
+    env = os.environ if env is None else env
+    provider = _current_provider(env)
+    saved = str(_load_settings(recordings).get("opencode_go_model") or "").strip()
+    if provider == "opencode-go" and saved:
+        return saved, "settings"
+    env_model = (env.get("RW_LLM_MODEL") or "").strip()
+    if env_model:
+        return env_model, "env"
+    return _DEFAULT_MODELS.get(provider, ""), "default"
 
 
 def _safe_new_bundle_id(name: str) -> str:
@@ -131,7 +186,7 @@ def _spawn_scan(recordings_dir: Path, prefix: str, url: str,
 
 
 def _spawn_agent(recordings_dir: Path, run_id: str, url: str, task: str,
-                 max_steps: int, headed: bool = True):
+                 max_steps: int, headed: bool = True, model: str | None = None):
     """Run one browser-use agent task as a subprocess (runner CLI)."""
     runs_dir = recordings_dir / "agent-runs"
     runs_dir.mkdir(parents=True, exist_ok=True)
@@ -139,6 +194,8 @@ def _spawn_agent(recordings_dir: Path, run_id: str, url: str, task: str,
     cmd = [sys.executable, "-m", "recordweb.agent.runner", "--url", url,
            "--task", task, "--out", str(out_path),
            "--max-steps", str(max_steps)]
+    if model:
+        cmd += ["--model", model]
     if not headed:
         cmd.append("--headless")
     log = open(runs_dir / f"{run_id}.log", "ab")
@@ -191,7 +248,8 @@ def create_app(recordings_dir) -> FastAPI:
     recordings = Path(recordings_dir).resolve()
     recordings.mkdir(parents=True, exist_ok=True)
     app = FastAPI(title="RecordWeb")
-    state = {"recorder": None, "recorder_id": None, "replay": None, "replay_port": None}
+    state = {"recorder": None, "recorder_id": None, "replay": None, "replay_port": None,
+             "go_models_cache": None, "settings_lock": threading.Lock()}
 
     @app.middleware("http")
     async def _localhost_only(request: Request, call_next):
@@ -532,6 +590,59 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         state["scan_proc"] = None
         return {"stopped": True, "prefix": state.get("scan_prefix")}
 
+    def _settings_payload():
+        provider = _current_provider()
+        saved = str(_load_settings(recordings).get("opencode_go_model") or "").strip()
+        effective, source = _effective_agent_model(recordings)
+        cache = state.get("go_models_cache")
+        presets = cache["models"] if cache else OPENCODE_GO_PRESETS
+        return {
+            "provider": provider,
+            "selected_model": saved,
+            "effective_model": effective,
+            "effective_source": source,
+            "presets": presets,
+            "models_source": cache["source"] if cache else "preset",
+        }
+
+    @app.get("/api/settings")
+    def settings_get():
+        return _settings_payload()
+
+    @app.post("/api/settings")
+    def settings_post(body: SettingsUpdate):
+        model = (body.model or "").strip()
+        if model and not _MODEL_ID_RE.match(model):
+            raise HTTPException(400, "invalid model id")
+        with state["settings_lock"]:
+            data = _load_settings(recordings)
+            if model:
+                data["opencode_go_model"] = model
+            else:
+                data.pop("opencode_go_model", None)
+            _save_settings(recordings, data)
+        return _settings_payload()
+
+    @app.get("/api/settings/models")
+    def settings_models(refresh: bool = Query(default=False)):
+        cache = state.get("go_models_cache")
+        now = time.time()
+        if cache and not refresh and now - cache["ts"] < _GO_MODELS_TTL:
+            return {"models": cache["models"], "source": cache["source"],
+                    "cached": True, "error": cache.get("error")}
+        try:
+            models = _fetch_opencode_go_models()
+            state["go_models_cache"] = {"models": models, "source": "live",
+                                        "ts": now, "error": None}
+            return {"models": models, "source": "live", "cached": False, "error": None}
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"[:200]
+            if cache:
+                return {"models": cache["models"], "source": cache["source"],
+                        "cached": True, "error": err}
+            return {"models": OPENCODE_GO_PRESETS, "source": "preset",
+                    "cached": False, "error": err}
+
     @app.post("/api/agent/run")
     def agent_run(body: AgentStart):
         task = (body.task or "").strip()
@@ -549,7 +660,10 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         run_id = ("run-" + datetime.now().strftime("%Y%m%d-%H%M%S")
                   + "-" + uuid.uuid4().hex[:6])
         max_steps = min(max(int(body.max_steps or 50), 1), 200)
-        proc = _spawn_agent(recordings, run_id, url, task, max_steps, body.headed)
+        provider = _current_provider()
+        saved = str(_load_settings(recordings).get("opencode_go_model") or "").strip()
+        model = saved if (provider == "opencode-go" and saved) else None
+        proc = _spawn_agent(recordings, run_id, url, task, max_steps, body.headed, model)
         runs_dir = recordings / "agent-runs"
         state["agent_proc"] = proc
         state["agent_id"] = run_id
@@ -557,7 +671,8 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         state["agent_task"] = task
         state["agent_out"] = str(runs_dir / f"{run_id}.json")
         state["agent_log"] = str(runs_dir / f"{run_id}.log")
-        return {"id": run_id, "pid": getattr(proc, "pid", None), "url": url}
+        return {"id": run_id, "pid": getattr(proc, "pid", None), "url": url,
+                "model": _effective_agent_model(recordings)[0]}
 
     @app.post("/api/agent/stop")
     def agent_stop():
@@ -633,6 +748,7 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
                 "agent_running": _agent_proc() is not None,
                 "agent_id": state.get("agent_id"), "agent_url": state.get("agent_url"),
                 "agent_task": (state.get("agent_task") or "")[:120],
+                "agent_model": _effective_agent_model(recordings)[0],
                 "agent_log_tail": _agent_log_tail(),
                 "agent_result": _agent_result(),
                 "replay_port": replay["port"] if replay_running else None,

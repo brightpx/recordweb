@@ -275,10 +275,15 @@ def main(argv=None) -> int:
     ap.add_argument("--task", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--max-steps", type=int, default=50)
+    ap.add_argument("--model", default="",
+                    help="model id override (beats RW_LLM_MODEL for this run)")
     ap.add_argument("--headed", action="store_true", default=True)
     ap.add_argument("--headless", action="store_true")
     ap.add_argument("--no-vision", action="store_true")
     args = ap.parse_args(argv)
+    override_model = (args.model or "").strip()
+    if override_model:
+        os.environ["RW_LLM_MODEL"] = override_model
     out_path = Path(args.out)
     result = {"url": args.url, "task": args.task, "successful": False,
               "final_result": None, "steps": 0, "error": None}
@@ -287,6 +292,11 @@ def main(argv=None) -> int:
             args.url, args.task, max_steps=args.max_steps,
             headed=not args.headless, use_vision=not args.no_vision))
         code = 0 if result.get("successful") else 1
+        if not result.get("model"):
+            try:
+                result["model"] = resolve_provider()[2]
+            except Exception:
+                result["model"] = override_model or os.environ.get("RW_LLM_MODEL") or ""
     except AgentError as exc:
         result["error"] = str(exc)
         print(f"agent error: {exc}", file=sys.stderr)

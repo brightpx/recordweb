@@ -30,8 +30,8 @@ class FakeProc:
 def test_agent_run_status_stop_with_spawn_seam(tmp_path, monkeypatch):
     seen = {}
 
-    def fake_spawn_agent(recordings_dir, run_id, url, task, max_steps, headed):
-        seen["call"] = (run_id, url, task, max_steps, headed)
+    def fake_spawn_agent(recordings_dir, run_id, url, task, max_steps, headed, model=None):
+        seen["call"] = (run_id, url, task, max_steps, headed, model)
         runs = recordings_dir / "agent-runs"
         runs.mkdir(parents=True, exist_ok=True)
         (runs / f"{run_id}.log").write_text("agent step 1: goto\n", encoding="utf-8")
@@ -44,7 +44,7 @@ def test_agent_run_status_stop_with_spawn_seam(tmp_path, monkeypatch):
         "max_steps": 7, "headed": False})
     assert r.status_code == 200, r.text
     run_id = r.json()["id"]
-    assert seen["call"] == (run_id, "https://shop.example/", "find the cheapest book", 7, False)
+    assert seen["call"] == (run_id, "https://shop.example/", "find the cheapest book", 7, False, None)
     st = client.get("/api/record/status").json()
     assert st["agent_running"] is True
     assert st["agent_id"] == run_id

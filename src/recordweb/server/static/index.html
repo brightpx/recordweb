@@ -16,6 +16,7 @@
     <button class="tab-btn active" data-tab="record" role="tab">บันทึก session ใหม่</button>
     <button class="tab-btn" data-tab="scan" role="tab">สแกนเว็บอัตโนมัติ</button>
     <button class="tab-btn" data-tab="agent" role="tab">AI Agent (browser-use)</button>
+    <button class="tab-btn" data-tab="settings" role="tab">ตั้งค่า</button>
   </nav>
   <div id="status-pill" class="status-pill idle"><span class="dot"></span><span id="status-text">พร้อมบันทึก</span></div>
 </header>
@@ -108,6 +109,7 @@
           <li>ใช้ key จากเซิร์ฟเวอร์ (เช่น OpenCode Go อ่านอัตโนมัติ)</li>
         </ol>
       </div>
+      <p class="hint" id="agent-model-hint">โมเดล: — · เปลี่ยนได้ในแท็บ “ตั้งค่า”</p>
       <label class="field-label" for="agent-url">URL เริ่มต้น (ไม่บังคับ)</label>
       <input id="agent-url" class="input" placeholder="https://เว็บที่ให้ agent ทำงาน…">
       <label class="field-label" for="agent-task">งานที่ให้ทำ</label>
@@ -125,6 +127,40 @@
       <p class="hint" id="agent-status">ใช้ key ของเซิร์ฟเวอร์ (RW_LLM_API_KEY หรือ provider ของ OpenCode ที่ login ไว้ เช่น opencode-go)</p>
       <div id="agent-result" class="agent-result" hidden></div>
       <pre id="agent-log" hidden></pre>
+    </section>
+
+    <section id="settings-panel" class="panel tab-panel" data-tab-panel="settings" hidden>
+      <div class="panel-head">
+        <h2>ตั้งค่า</h2>
+        <button id="settings-refresh" class="btn ghost" title="ดึงรายการโมเดลล่าสุดจาก OpenCode Go">⟳ ดึงรายการโมเดลล่าสุด</button>
+      </div>
+      <div class="howto"><b>วิธีใช้</b>
+        <ol>
+          <li>เลือก preset โมเดลของ OpenCode Go ที่จะใช้กับ AI Agent</li>
+          <li>คลิกการ์ดเพื่อเลือก — บันทึกทันทีและใช้กับงานถัดไปโดยไม่ต้อง restart</li>
+          <li>ดูราคาต่อ 1M token ในแต่ละการ์ด — รุ่น Flash ถูกกว่า kimi-k3 หลายสิบเท่า</li>
+        </ol>
+      </div>
+      <div class="settings-current">
+        <div class="settings-row">
+          <span class="muted">ผู้ให้บริการ (provider)</span>
+          <b id="settings-provider">—</b>
+        </div>
+        <div class="settings-row">
+          <span class="muted">โมเดลที่จะใช้กับงานถัดไป</span>
+          <span><b id="settings-effective">—</b> <span id="settings-source" class="badge">—</span></span>
+        </div>
+        <p class="hint" id="settings-note"></p>
+        <div class="row small" style="margin-top:.45rem">
+          <button id="settings-reset" class="btn ghost" title="ลบ preset ที่เลือกไว้ กลับไปใช้ค่าเริ่มต้นของเซิร์ฟเวอร์">ใช้ค่าเริ่มต้นของเซิร์ฟเวอร์</button>
+        </div>
+      </div>
+      <div class="panel-head" style="margin-top:.9rem">
+        <h3>Preset โมเดล OpenCode Go</h3>
+        <span class="muted small" id="settings-models-source"></span>
+      </div>
+      <div id="model-presets" class="model-grid"></div>
+      <p class="hint" id="settings-hint"></p>
     </section>
 
     <div id="empty-state" class="empty panel">
