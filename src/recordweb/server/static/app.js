@@ -4,6 +4,7 @@ let selectedSeq = null, templateSeqs = null, templateLabel = "";
 let replayInfo = null; // {bundle, url, port} synced from server status
 let browserReplayInfo = null; // {bundle, url} HTML web replay, synced from server status
 let recordingRunning = false; // synced from server status; drives resume/stop button
+let scanWasRunning = false; // for scan-finished transition (reload bundle list)
 
 // ── global progress + busy helpers ───────────────────────────────────
 let pendingOps = 0;
@@ -502,6 +503,24 @@ async function pollStatus() {
         resumeBtn.title = "";
       }
     }
+    // Sync scan panel with the server's scan state.
+    const scanStartBtn = $("#scan-start"), scanStopBtn = $("#scan-stop"), scanStatus = $("#scan-status");
+    if (scanStartBtn && scanStopBtn) {
+      const scanBusy = scanStartBtn.classList.contains("busy") || scanStopBtn.classList.contains("busy");
+      if (!scanBusy) {
+        scanStartBtn.disabled = !!s.scan_running;
+        scanStopBtn.disabled = !s.scan_running;
+      }
+      if (scanStatus) {
+        scanStatus.textContent = s.scan_running
+          ? `กำลังสแกน ${s.scan_url || ""} — เสร็จแล้ว ${s.scan_pages || 0} หน้า`
+          : (s.scan_pages
+            ? `สแกนล่าสุด: ${s.scan_pages} หน้า (ไฟล์แยกอยู่ใน Recordings)`
+            : "สแกนทีละหน้าเป็นไฟล์แยกใน Recordings — กดเล่นซ้ำทีละหน้าได้เลย");
+      }
+      if (!s.scan_running && scanWasRunning) loadBundles();
+      scanWasRunning = !!s.scan_running;
+    }
     if (s.running) {
       pill.classList.add("running"); pill.classList.remove("idle");
       txt.textContent = `กำลังบันทึก ${s.id || ""}`;
@@ -583,6 +602,34 @@ async function resumeRecording(id, mode, clickMode) {
 $("#resume-btn").onclick = () => {
   if (recordingRunning) { stopRecording($("#resume-btn")); return; }
   if (current) resumeRecording(current, $("#resume-mode").value, $("#resume-click-mode").checked);
+};
+$("#scan-start").onclick = async () => {
+  const url = $("#scan-url").value.trim();
+  if (!url) { toast("ใส่ URL ที่ต้องการสแกนก่อน"); return; }
+  const btn = $("#scan-start");
+  setBusy(btn, true, "กำลังเริ่ม…");
+  try {
+    const r = await apiFetch("/api/record/scan", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url,
+        max_pages: parseInt($("#scan-max-pages").value || "20", 10),
+        max_depth: parseInt($("#scan-max-depth").value || "2", 10),
+        headed: $("#scan-headed").checked,
+      }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { toast("เริ่มสแกนไม่สำเร็จ: " + JSON.stringify(d)); return; }
+    toast(`กำลังสแกน ${url} — แต่ละหน้าจะโผล่ใน Recordings`);
+  } finally { setBusy(btn, false); pollStatus(); }
+};
+$("#scan-stop").onclick = async () => {
+  const btn = $("#scan-stop");
+  setBusy(btn, true, "กำลังหยุด…");
+  try {
+    await apiFetch("/api/record/scan/stop", { method: "POST" });
+    toast("หยุดสแกนแล้ว");
+  } finally { setBusy(btn, false); pollStatus(); loadBundles(); }
 };
 $("#refresh").onclick = loadBundles;
 $("#import-file").addEventListener("change", async (e) => {

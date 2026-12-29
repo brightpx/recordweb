@@ -40,6 +40,24 @@
       <p class="hint">โหมดอัตโนมัติบางเว็บจะบล็อก — ถ้าเจอให้ลองโหมด MITM หรือ CDP</p>
     </section>
 
+    <section id="scan-panel" class="panel">
+      <h2>สแกนเว็บอัตโนมัติ</h2>
+      <label class="field-label" for="scan-url">URL เริ่มต้น</label>
+      <input id="scan-url" class="input" placeholder="https://เว็บที่ต้องการสแกน…">
+      <div class="row small scan-nums">
+        <label>หน้าสูงสุด <input id="scan-max-pages" class="input" type="number" min="1" max="200" value="20"></label>
+        <label>ความลึก <input id="scan-max-depth" class="input" type="number" min="0" max="5" value="2"></label>
+        <label class="check" title="เปิดเบราว์เซอร์ให้เห็นขณะสแกน (เผื่อต้อง login มือ)">
+          <input type="checkbox" id="scan-headed"> แสดงเบราว์เซอร์
+        </label>
+      </div>
+      <div class="row">
+        <button id="scan-start" class="btn primary">▶ เริ่มสแกน</button>
+        <button id="scan-stop" class="btn danger" disabled>■ หยุด</button>
+      </div>
+      <p class="hint" id="scan-status">สแกนทีละหน้าเป็นไฟล์แยกใน Recordings — กดเล่นซ้ำทีละหน้าได้เลย</p>
+    </section>
+
     <section class="panel grow">
       <div class="panel-head">
         <h2>Recordings</h2>

@@ -52,6 +52,7 @@ h2{font-size:1rem;margin:0 0 .6rem} h3{font-size:.9rem;margin:0 0 .5rem;color:va
 .check{display:flex;gap:.45rem;align-items:center;color:var(--muted);font-size:.88rem;margin:.35rem 0;cursor:pointer}
 .row{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}
 .row.small{font-size:.85rem}
+.scan-nums .input{width:5rem;margin-left:.3rem}
 .btn{background:var(--panel2);color:var(--text);border:1px solid var(--border2);border-radius:8px;
   padding:.45rem .8rem;cursor:pointer;text-decoration:none;font-size:.88rem;display:inline-block}
 .btn:hover{border-color:var(--accent)}

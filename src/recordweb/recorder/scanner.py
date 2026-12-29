@@ -35,6 +35,8 @@ class ScanConfig:
     headed: bool = False
     settle_ms: int = 2500
     scroll: bool = True
+    name_prefix: str = ""      # prepended to every sub-bundle filename
+    manifest_name: str = "scan.json"
 
 
 def reg_domain(host: str) -> str:
@@ -154,10 +156,26 @@ def scan_site(config: ScanConfig, session_factory=None, log=print) -> dict:
     seen = {seed}
     pages: list[dict] = []
     idx = 0
+    def _write_manifest(complete: bool):
+        manifest = {
+            "seed_url": seed,
+            "started_at": started_at,
+            "max_pages": config.max_pages,
+            "max_depth": config.max_depth,
+            "scanned": len([p for p in pages if p.get("status") == "ok"]),
+            "total": len(pages),
+            "complete": complete,
+            "pages": pages,
+        }
+        (out / config.manifest_name).write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        return manifest
+
+    started_at = datetime.now(timezone.utc).isoformat()
     while queue and len(pages) < config.max_pages:
         url, depth = queue.popleft()
         idx += 1
-        bundle = out / f"{idx:03d}-{slugify_url(url)}.record"
+        bundle = out / f"{config.name_prefix}{idx:03d}-{slugify_url(url)}.record"
         t0 = time.time()
         try:
             res = _record_page(bundle, url, config, factory)
@@ -173,20 +191,10 @@ def scan_site(config: ScanConfig, session_factory=None, log=print) -> dict:
         log(f"[{idx}] {url} -> {res['status']} entries={res.get('entries')} "
             f"clicks={res.get('clicks')} links={res.get('linksFound')} "
             f"title={res.get('title')!r}")
+        _write_manifest(complete=False)  # progress visible before the scan ends
         if depth < config.max_depth:
             for n in accepted:
                 if n not in seen:
                     seen.add(n)
                     queue.append((n, depth + 1))
-    manifest = {
-        "seed_url": seed,
-        "started_at": datetime.now(timezone.utc).isoformat(),
-        "max_pages": config.max_pages,
-        "max_depth": config.max_depth,
-        "scanned": len([p for p in pages if p.get("status") == "ok"]),
-        "total": len(pages),
-        "pages": pages,
-    }
-    (out / "scan.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-    return manifest
+    return _write_manifest(complete=True)

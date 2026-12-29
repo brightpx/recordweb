@@ -105,6 +105,18 @@ def test_scan_splits_sub_sessions_and_caps_depth(tmp_path):
     assert len(saved["pages"]) == 3
 
 
+def test_scan_prefix_and_custom_manifest_name(tmp_path):
+    cfg = ScanConfig(seed_url="https://shop.test/", out_dir=tmp_path / "recs",
+                     max_pages=2, max_depth=1, scroll=False,
+                     name_prefix="scan-shop-", manifest_name="scan-shop-scan.json")
+    manifest = scan_site(cfg, session_factory=_factory, log=lambda m: None)
+    assert manifest["complete"] is True
+    names = [p["bundle"] for p in manifest["pages"]]
+    assert all(n.startswith("scan-shop-00") for n in names)
+    assert (tmp_path / "recs" / "scan-shop-scan.json").exists()
+    assert not (tmp_path / "recs" / "scan.json").exists()
+
+
 def test_scan_respects_max_pages(tmp_path):
     cfg = ScanConfig(seed_url="https://shop.test/", out_dir=tmp_path / "scan",
                      max_pages=2, max_depth=2, scroll=False)

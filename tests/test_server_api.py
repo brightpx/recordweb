@@ -111,6 +111,53 @@ def test_record_start_unknown_mode_400(tmp_path):
     assert r.status_code == 400
 
 
+def test_scan_start_status_stop_with_spawn_seam(tmp_path, monkeypatch):
+    seen = {}
+
+    class FakeProc:
+        pid = 7777
+
+        def poll(self): return None
+        def terminate(self): seen["terminated"] = True
+        def wait(self, timeout=None): return 0
+        def kill(self): seen["killed"] = True
+
+    def fake_spawn_scan(recordings_dir, prefix, url, max_pages, max_depth, headed):
+        seen["call"] = (prefix, url, max_pages, max_depth, headed)
+        return FakeProc()
+
+    monkeypatch.setattr(server_app, "_spawn_scan", fake_spawn_scan)
+    client = TestClient(create_app(tmp_path))
+    r = client.post("/api/record/scan",
+                    json={"url": "https://shop.example/", "max_pages": 5, "max_depth": 1})
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["prefix"].startswith("scan-shop.example-")
+    assert seen["call"] == (data["prefix"], "https://shop.example/", 5, 1, False)
+    st = client.get("/api/record/status").json()
+    assert st["scan_running"] is True
+    assert st["scan_url"] == "https://shop.example/"
+    assert st["scan_pages"] == 0
+    # recording start conflicts while a scan is running (shared profile)
+    r2 = client.post("/api/record/start", json={"url": "http://orig/"})
+    assert r2.status_code == 409
+    r3 = client.post("/api/record/scan/stop")
+    assert r3.status_code == 200 and r3.json()["stopped"] is True
+    assert seen.get("terminated") is True
+    st2 = client.get("/api/record/status").json()
+    assert st2["scan_running"] is False
+
+
+def test_scan_start_rejects_bad_url(tmp_path, monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("must not spawn")
+
+    monkeypatch.setattr(server_app, "_spawn_scan", boom)
+    client = TestClient(create_app(tmp_path))
+    assert client.post("/api/record/scan", json={"url": "ftp://x/"}).status_code == 400
+    assert client.post("/api/record/scan", json={"url": ""}).status_code == 400
+
+
 def test_import_zip_bundle(tmp_path):
     src = _make_bundle(tmp_path / "src")
     buf = io.BytesIO()

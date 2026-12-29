@@ -72,6 +72,8 @@ def main(argv=None) -> int:
     p.add_argument("--out", default="", help="output dir (default recordings/scan-<domain>-<timestamp>)")
     p.add_argument("--max-pages", type=int, default=20)
     p.add_argument("--max-depth", type=int, default=2)
+    p.add_argument("--prefix", default="", help="prefix for sub-bundle filenames (web UI scans)")
+    p.add_argument("--manifest", default="scan.json", help="manifest filename in the output dir")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--headed", action="store_true", help="show the browser while scanning")
     g.add_argument("--headless", action="store_true", default=True)
@@ -207,9 +209,10 @@ def main(argv=None) -> int:
                            + "-" + _dt.now().strftime("%Y%m%d-%H%M%S"))
         manifest = scan_site(ScanConfig(
             seed_url=args.url, out_dir=out, max_pages=args.max_pages,
-            max_depth=args.max_depth, headed=args.headed))
+            max_depth=args.max_depth, headed=args.headed,
+            name_prefix=args.prefix, manifest_name=args.manifest))
         print(f"scan done: {manifest['scanned']}/{manifest['total']} pages ok -> {out}")
-        print(f"manifest: {Path(out) / 'scan.json'}")
+        print(f"manifest: {Path(out) / args.manifest}")
         return 0 if manifest["scanned"] else 1
     elif args.cmd == "list":
         root = Path(args.recordings)

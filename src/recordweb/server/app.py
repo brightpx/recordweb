@@ -41,6 +41,13 @@ class RecordResume(BaseModel):
     click_mode: bool = False
 
 
+class ScanStart(BaseModel):
+    url: str = ""
+    max_pages: int = 20
+    max_depth: int = 2
+    headed: bool = False
+
+
 class ReplayBrowserStart(BaseModel):
     url: str = ""
     play_clicks: bool = False
@@ -96,6 +103,23 @@ def _spawn_mitm_chrome(recordings_dir: Path, bundle_id: str, url: str, click_mod
     if click_mode:
         cmd.append("--click-mode")
     return subprocess.Popen(cmd)
+
+
+def _spawn_scan(recordings_dir: Path, prefix: str, url: str,
+                max_pages: int, max_depth: int, headed: bool = False):
+    """Run the auto-scan CLI as a subprocess; sub-bundles land flattened
+    in the recordings dir with a shared name prefix (+ <prefix>scan.json)."""
+    cmd = [sys.executable, "-m", "recordweb", "scan", "--url", url,
+           "--out", str(recordings_dir), "--max-pages", str(max_pages),
+           "--max-depth", str(max_depth), "--prefix", prefix,
+           "--manifest", f"{prefix}scan.json"]
+    if headed:
+        cmd.append("--headed")
+    log = open(recordings_dir / f"{prefix}scan.log", "ab")
+    try:
+        return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+    finally:
+        log.close()
 
 
 def _spawn_browser_replay(recordings_dir: Path, bundle_id: str, url: str,
@@ -355,6 +379,22 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         return Response(content=data, media_type=media,
                         headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
+    def _scan_proc():
+        proc = state.get("scan_proc")
+        if proc is not None and proc.poll() is not None:
+            state["scan_proc"] = None  # finished on its own
+            return None
+        return proc
+
+    def _scan_pages_done() -> int:
+        mp = state.get("scan_manifest")
+        if not mp:
+            return 0
+        try:
+            return len(json.loads(Path(mp).read_text(encoding="utf-8")).get("pages") or [])
+        except Exception:
+            return 0
+
     @app.post("/api/record/start")
     def record_start(body: RecordStart):
         mode = "cdp" if body.cdp else body.mode
@@ -363,6 +403,8 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         proc = state.get("recorder")
         if proc is not None and proc.poll() is None:
             raise HTTPException(409, "a recording is already running")
+        if _scan_proc() is not None:
+            raise HTTPException(409, "a scan is already running")
         bundle_id = "sess-" + datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6] + ".record"
         if mode == "mitm":
             # New bundle via mitmproxy + normal Chrome (mitm-chrome creates
@@ -395,6 +437,46 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         state["recorder_id"] = None
         return {"stopped": True, "id": bundle_id}
 
+    @app.post("/api/record/scan")
+    def scan_start(body: ScanStart):
+        from recordweb.recorder.scanner import reg_domain
+        url = (body.url or "").strip()
+        parsed = urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise HTTPException(400, "scan requires an http(s) URL")
+        rec = state.get("recorder")
+        if (rec is not None and rec.poll() is None) or _scan_proc() is not None:
+            raise HTTPException(409, "a recording or scan is already running")
+        prefix = (f"scan-{reg_domain(parsed.hostname)}-"
+                  f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-")
+        max_pages = min(max(int(body.max_pages or 20), 1), 200)
+        max_depth = min(max(int(body.max_depth), 0), 5)
+        proc = _spawn_scan(recordings, prefix, url, max_pages, max_depth, body.headed)
+        state["scan_proc"] = proc
+        state["scan_prefix"] = prefix
+        state["scan_url"] = url
+        state["scan_manifest"] = str(recordings / f"{prefix}scan.json")
+        return {"prefix": prefix, "url": url, "pid": getattr(proc, "pid", None)}
+
+    @app.post("/api/record/scan/stop")
+    def scan_stop():
+        proc = _scan_proc()
+        if proc is None:
+            return {"stopped": False}
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        state["scan_proc"] = None
+        return {"stopped": True, "prefix": state.get("scan_prefix")}
+
     @app.post("/api/record/resume")
     def record_resume(body: RecordResume):
         """Continue recording into an existing bundle (seq numbering resumes
@@ -405,6 +487,8 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         proc = state.get("recorder")
         if proc is not None and proc.poll() is None:
             raise HTTPException(409, "a recording is already running")
+        if _scan_proc() is not None:
+            raise HTTPException(409, "a scan is already running")
         url = body.url or _last_page_url(bundle) or bundle_start_url(bundle)
         stop = recordings / body.id / "STOP"
         if stop.exists():
@@ -437,8 +521,12 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
             state["browser_replay"] = None
             state["browser_replay_bundle"] = None
             state["browser_replay_url"] = None
+        scan_proc_live = _scan_proc() is not None
         return {"running": running, "id": state.get("recorder_id"),
                 "pid": getattr(proc, "pid", None), "replay_running": replay_running,
+                "scan_running": scan_proc_live, "scan_url": state.get("scan_url"),
+                "scan_prefix": state.get("scan_prefix"),
+                "scan_pages": _scan_pages_done(),
                 "replay_port": replay["port"] if replay_running else None,
                 "replay_bundle": state.get("replay_bundle") if replay_running else None,
                 "browser_replay_running": browser_running,
