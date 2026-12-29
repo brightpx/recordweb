@@ -88,6 +88,8 @@ def test_make_agent_uses_local_chromium_browser(monkeypatch):
     _make_agent("do things", "https://shop.example/", llm=object(), headed=False)
     assert captured["browser_args"] == ("chromium",)
     assert captured["browser_kwargs"]["headless"] is True
+    # agent runs in its OWN persistent AI session profile, not a sidebar bundle's
+    assert captured["browser_kwargs"]["user_data_dir"].replace("\\", "/").endswith("recordings/agent-profile")
     assert "https://shop.example/" in captured["agent_kwargs"]["task"]
 
 

@@ -176,12 +176,27 @@ def build_llm(env=None):
     return ChatGoogle(model=model, api_key=key)
 
 
+def agent_profile_dir(env=None):
+    """The AI agent's OWN persistent browser profile (its own session,
+    separate from sidebar recordings): log in once (headed) and later
+    runs stay signed in. Override with RW_AGENT_PROFILE."""
+    env = os.environ if env is None else env
+    override = (env.get("RW_AGENT_PROFILE") or "").strip()
+    if override:
+        return Path(override)
+    return Path(__file__).resolve().parents[3] / "recordings" / "agent-profile"
+
+
 def _make_agent(task, url, llm, headed=True, use_vision=True):
     from browser_use import Agent, Browser
     full_task = f"First go to {url}. Then: {task}" if url else task
     # browser-use 1.0: bare Browser() is a CLOUD browser and rejects
     # headless=; local Playwright chromium must be requested explicitly.
-    browser_kw = {"browser": Browser("chromium", headless=not headed)}
+    # user_data_dir gives the agent its own persistent session/profile.
+    profile = agent_profile_dir()
+    profile.mkdir(parents=True, exist_ok=True)
+    browser_kw = {"browser": Browser("chromium", headless=not headed,
+                                     user_data_dir=str(profile))}
     try:
         return Agent(task=full_task, llm=llm, use_vision=use_vision, **browser_kw)
     except TypeError:
