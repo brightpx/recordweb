@@ -49,6 +49,20 @@ else { window.addEventListener('load', window.__rw_rrweb_start); }
 """
 
 
+def _initial_navigation_action(page_url: str, start_url: str, external: bool) -> str:
+    """Decide the first navigation after binding handlers on attach.
+
+    - no start URL: leave the page alone ("none")
+    - external + already on the start URL: "reload" (recapture document)
+    - otherwise: "goto" the start URL (launched mode always goes)
+    """
+    if not start_url:
+        return "none"
+    if external and page_url == start_url:
+        return "reload"
+    return "goto"
+
+
 def _cookies_from_header(headers: dict) -> list[dict]:
     out = []
     for part in (headers.get("cookie") or "").split(";"):
@@ -117,7 +131,7 @@ class RecorderSession:
         port yet, launch a normal Chrome window (own profile) ourselves
         and retry — pressing record with CDP ticked must not just die."""
         try:
-            return self._pw.chromium.connect_over_cdp(self.cdp_url)
+            return self._pw.chromium.connect_over_cdp(self.cdp_url, timeout=30000)
         except Exception:
             pass
         from recordweb.recorder.chrome_launcher import launch_chrome
@@ -137,7 +151,7 @@ class RecorderSession:
                         break
             except Exception:
                 time.sleep(0.5)
-        return self._pw.chromium.connect_over_cdp(self.cdp_url)
+        return self._pw.chromium.connect_over_cdp(self.cdp_url, timeout=30000)
 
     # -- lifecycle ---------------------------------------------------------
     def start(self):
@@ -193,11 +207,17 @@ class RecorderSession:
         self.context.on("page", self._bind_page)
         self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
         self._bind_page(self.page)  # guarded against double-binding inside
-        # External browser: never navigate away from a page the user already
-        # opened; only navigate a blank tab to the start URL.
-        if self.start_url and (not self._external or self.page.url in ("", "about:blank", "chrome://new-tab-page/")):
+        # External browser: an explicit start URL wins — navigate to it (or
+        # reload it when the page is already there) so the full document
+        # load is captured. Without this, attaching mid-session yields a
+        # bundle with no HTML document and replay cannot render any page.
+        action = _initial_navigation_action(self.page.url, self.start_url, self._external)
+        if action != "none":
             try:
-                self.page.goto(self.start_url, wait_until="load", timeout=30000)
+                if action == "reload":
+                    self.page.reload(wait_until="load", timeout=30000)
+                else:
+                    self.page.goto(self.start_url, wait_until="load", timeout=30000)
             except Exception:
                 pass  # user may still be navigating; recording continues
         return self

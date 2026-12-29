@@ -194,9 +194,14 @@ def main(argv=None) -> int:
                 b = read_bundle(d)
                 print(f"{d.name}  entries={b.manifest.get('stats', {}).get('entries', '?')}  {b.manifest.get('start_url', '')}")
     elif args.cmd == "chrome":
-        from recordweb.recorder.chrome_launcher import launch_chrome
+        from recordweb.recorder.chrome_launcher import launch_chrome, navigate_via_cdp
         try:
             proc = launch_chrome(args.profile, port=args.port, url=args.url or None)
+            if args.url:
+                try:
+                    navigate_via_cdp(args.port, args.url)
+                except Exception:
+                    print("เปิด URL ผ่าน CDP ไม่ได้ — ให้พิมพ์ URL เองในหน้าต่าง Chrome ที่เปิดขึ้น")
         except FileNotFoundError as exc:
             print(str(exc), file=sys.stderr)
             return 2
@@ -208,7 +213,7 @@ def main(argv=None) -> int:
         import shutil
         import subprocess
         import time
-        from recordweb.recorder.chrome_launcher import launch_chrome
+        from recordweb.recorder.chrome_launcher import launch_chrome, navigate_via_cdp
 
         candidate = Path(sys.executable).parent / ("mitmdump.exe" if os.name == "nt" else "mitmdump")
         mitmdump = shutil.which("mitmdump") or (str(candidate) if candidate.exists() else None)
@@ -247,6 +252,11 @@ def main(argv=None) -> int:
         print("ครั้งแรกเท่านั้น: ติดตั้ง CA ของ mitmproxy (ดู README หัวข้อ MITM) ไม่งั้นเว็บ HTTPS จะขึ้นไม่ปลอดภัย")
         try:
             chrome = launch_chrome(args.profile, url=args.url or None, proxy_server=proxy)
+            if args.url:
+                try:
+                    navigate_via_cdp(9222, args.url)
+                except Exception:
+                    print("เปิด URL ผ่าน CDP ไม่ได้ — ให้พิมพ์ URL เองในหน้าต่าง Chrome ที่เปิดขึ้น")
             print(f"Chrome เปิดแล้ว (pid {chrome.pid}) — login/ทำ flow ในหน้าต่างนั้นได้เลย")
             print(f"เสร็จแล้วหยุดบันทึกด้วย: สร้างไฟล์ {stop_file} หรือกด Ctrl+C ที่นี่")
             while mitm_proc.poll() is None:

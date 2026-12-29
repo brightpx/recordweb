@@ -131,6 +131,13 @@ def test_serve_localhost_strips_recorded_cors_headers(tmp_path):
 
 def test_default_start_url_picks_real_html_document(tmp_path):
     w = BundleWriter(tmp_path / "doc.record", meta={})
+    # An empty-body HTML response (e.g. measurement redirect) must not
+    # win either — it boots no app at all
+    w.append_entry({"id": "0b", "seq": 0, "startedDateTime": "t",
+                    "request": {"method": "POST", "url": "https://www.popmart.com/measurement/conversion", "headers": []},
+                    "response": {"status": 200, "headers": [{"name": "Content-Type", "value": "text/html"}],
+                                 "content": {"mimeType": "text/html", "size": 0}},
+                    "resourceType": ""}, resp_body=b"")
     # A shallow third-party document (e.g. Chrome's /downloads page) must
     # not win over the bundle's main-host pages either
     w.append_entry({"id": "0", "seq": 0, "startedDateTime": "t",

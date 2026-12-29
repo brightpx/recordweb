@@ -21,7 +21,10 @@ def test_build_chrome_command_uses_debug_port_and_separate_profile():
     assert "--remote-debugging-port=9223" in cmd
     assert "--remote-debugging-address=127.0.0.1" in cmd
     assert any(str(a).startswith("--user-data-dir=") for a in cmd)
-    assert cmd[-1] == "http://x/"
+    # URL must NOT be a CLI argument: Chrome launched with an initial URL
+    # makes Playwright's connect_over_cdp handshake hang; callers navigate
+    # afterwards via CDP (navigate_via_cdp) instead.
+    assert "http://x/" not in cmd
 
 
 def test_build_chrome_command_with_proxy():
@@ -61,6 +64,7 @@ def test_mitm_chrome_command_wires_proxy_and_stops(tmp_path, monkeypatch):
         return type("P", (), {"pid": 4242})()
 
     monkeypatch.setattr(launcher, "launch_chrome", fake_launch)
+    monkeypatch.setattr(launcher, "navigate_via_cdp", lambda port, url: seen.__setitem__("nav", url))
     rc = cli.main(["mitm-chrome", "--bundle", str(bundle), "--listen-port", "18080",
                    "--url", "https://www.popmart.com/"])
     assert rc == 0
@@ -155,6 +159,25 @@ def test_cdp_record_autolaunches_chrome_when_none_running(base_url, tmp_path):
             launched.terminate()
     bundle = read_bundle(root)
     assert len(bundle.entries()) >= 1
+
+
+def test_initial_navigation_action_external_cases():
+    """Attaching CDP to a page that already loaded (user opened the site
+    first, then pressed record) must reload/navigate so the full HTML
+    document is captured — otherwise the bundle has no document and
+    browser replay cannot render the page."""
+    from recordweb.recorder.playwright_recorder import _initial_navigation_action
+    # already on the start URL -> reload to recapture the document load
+    assert _initial_navigation_action("https://x/th", "https://x/th", external=True) == "reload"
+    # blank/new-tab page -> goto start URL
+    assert _initial_navigation_action("about:blank", "https://x/th", external=True) == "goto"
+    assert _initial_navigation_action("chrome://new-tab-page/", "https://x/th", external=True) == "goto"
+    # explicit start URL wins over whatever page is open
+    assert _initial_navigation_action("https://x/other", "https://x/th", external=True) == "goto"
+    # no start URL -> leave the user's page alone
+    assert _initial_navigation_action("https://x/th", "", external=True) == "none"
+    # launched (non-external) always goes to the start URL
+    assert _initial_navigation_action("about:blank", "https://x/th", external=False) == "goto"
 
 
 def test_server_record_start_cdp_passthrough(tmp_path, monkeypatch):

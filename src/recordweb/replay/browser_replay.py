@@ -146,11 +146,13 @@ class _Cand:
         mime = ((resp.get("content") or {}).get("mimeType") or "").lower()
         ct = next((str(h.get("value", "")).lower() for h in (resp.get("headers") or [])
                    if str(h.get("name", "")).lower() == "content-type"), "")
-        sniff = (bundle.blob_for(entry, "response") or b"")[:512].lstrip().lower()
+        _resp_blob = bundle.blob_for(entry, "response") or b""
+        sniff = _resp_blob[:512].lstrip().lower()
         if not sniff:
             sniff = (((resp.get("content") or {}).get("text")) or "").encode()[:512].lstrip().lower()
-        self.is_html = ("html" in mime or "html" in ct
-                        or sniff.startswith(b"<!doctype") or sniff.startswith(b"<html"))
+        self.is_html = (("html" in mime or "html" in ct
+                         or sniff.startswith(b"<!doctype") or sniff.startswith(b"<html"))
+                        and (len(_resp_blob) > 0 or bool(sniff)))
 
 
 class BundleMatcher:
@@ -278,10 +280,12 @@ def default_start_url(bundle: Bundle) -> str:
     for e in bundle.entries():
         resp = e.get("response") or {}
         mime = ((resp.get("content") or {}).get("mimeType") or "").lower()
-        sniff = (bundle.blob_for(e, "response") or b"")[:512].lstrip().lower()
+        _resp_blob = bundle.blob_for(e, "response") or b""
+        sniff = _resp_blob[:512].lstrip().lower()
         if not sniff:
             sniff = (((resp.get("content") or {}).get("text")) or "").encode()[:512].lstrip().lower()
-        if "html" in mime or sniff.startswith(b"<!doctype") or sniff.startswith(b"<html"):
+        if (("html" in mime or sniff.startswith(b"<!doctype") or sniff.startswith(b"<html"))
+                and (len(_resp_blob) > 0 or bool(sniff))):
             url = (e.get("request") or {}).get("url", "")
             last_segment = urlsplit(url).path.rstrip("/").rsplit("/", 1)[-1]
             if "." in last_segment:

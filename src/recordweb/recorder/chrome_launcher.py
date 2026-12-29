@@ -53,9 +53,25 @@ def build_chrome_command(exe, profile_dir, port=9222, url=None, proxy_server=Non
     ]
     if proxy_server:
         cmd.append(f"--proxy-server={proxy_server}")
-    if url:
-        cmd.append(url)
+    # NOTE: `url` is deliberately NOT passed as a CLI argument. Chrome
+    # launched with an initial URL makes Playwright's connect_over_cdp
+    # handshake hang (verified empirically); callers navigate afterwards
+    # via navigate_via_cdp() once the blank tab is attachable.
     return cmd
+
+
+def navigate_via_cdp(port: int, url: str, timeout: int = 15000) -> None:
+    """Open `url` in the Chrome already listening on `port`, then detach
+    (the browser window stays open and uncontrolled afterwards)."""
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as p:
+        browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{port}", timeout=timeout)
+        context = browser.contexts[0] if browser.contexts else browser.new_context()
+        page = context.pages[0] if context.pages else context.new_page()
+        try:
+            page.goto(url, wait_until="load", timeout=30000)
+        except Exception:
+            pass
 
 
 def launch_chrome(profile_dir, port=9222, url=None, exe=None, proxy_server=None) -> subprocess.Popen:
