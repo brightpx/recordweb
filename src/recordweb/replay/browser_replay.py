@@ -9,6 +9,7 @@ scored by host, cookie agreement, body agreement, query agreement and
 forward progression through the recorded timeline.
 """
 import json
+from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
 from playwright.sync_api import sync_playwright
@@ -411,8 +412,10 @@ class BrowserReplaySession:
         except Exception:
             route.abort()
 
-    def wait_until_closed(self):
+    def wait_until_closed(self, stop_file=None):
         while self.page is not None and not self.page.is_closed():
+            if stop_file is not None and Path(stop_file).exists():
+                break
             try:
                 self.page.wait_for_timeout(500)
             except Exception:

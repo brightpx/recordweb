@@ -109,6 +109,9 @@ def main(argv=None) -> int:
         uvicorn.run(create_app(args.bundle, cfg), host=args.host, port=args.port)
     elif args.cmd == "replay-browser":
         from recordweb.replay.browser_replay import BrowserReplaySession
+        stop_file = Path(args.bundle) / "REPLAY_STOP"
+        if stop_file.exists():
+            stop_file.unlink()
         with BrowserReplaySession(args.bundle, start_url=args.url or None,
                                   headed=not args.headless,
                                   localhost_port=None if args.origin else args.port) as session:
@@ -116,7 +119,7 @@ def main(argv=None) -> int:
             print("คลิกหน้าเว็บได้ตามปกติ ทุก request ถูกตอบจาก bundle ในเครื่อง (offline)")
             print("ปิดหน้าต่างเบราว์เซอร์หรือกด Ctrl+C เพื่อจบ")
             try:
-                session.wait_until_closed()
+                session.wait_until_closed(stop_file=stop_file)
             except KeyboardInterrupt:
                 pass
             m = session.matcher

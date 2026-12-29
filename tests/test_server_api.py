@@ -138,6 +138,48 @@ def test_list_entries_excludes_bodies_by_default(tmp_path):
     assert "response_body" in detail
 
 
+def test_replay_browser_start_stop_and_status(tmp_path, monkeypatch):
+    _make_bundle(tmp_path)
+    seen = {}
+
+    class FakeProc:
+        pid = 888
+        def poll(self): return None
+        def wait(self, timeout=None): return 0
+    def fake_spawn(recordings_dir, bundle_id, url):
+        seen["call"] = (bundle_id, url)
+        return FakeProc()
+
+    monkeypatch.setattr(server_app, "_spawn_browser_replay", fake_spawn)
+    client = TestClient(create_app(tmp_path))
+    r = client.post("/api/bundles/sess1.record/replay-browser", json={})
+    assert r.status_code == 200, r.text
+    assert r.json()["pid"] == 888
+    assert r.json()["url"].startswith("http://127.0.0.1:8766")
+    st = client.get("/api/record/status").json()
+    assert st["browser_replay_running"] is True
+    assert st["browser_replay_bundle"] == "sess1.record"
+    assert st["browser_replay_url"] == r.json()["url"]
+    r2 = client.post("/api/bundles/sess1.record/replay-browser/stop")
+    assert r2.json()["stopped"] is True
+    assert (tmp_path / "sess1.record" / "REPLAY_STOP").exists()
+    assert client.get("/api/record/status").json()["browser_replay_running"] is False
+
+
+def test_delete_bundle_removes_directory(tmp_path):
+    _make_bundle(tmp_path)
+    client = TestClient(create_app(tmp_path))
+    r = client.delete("/api/bundles/sess1.record")
+    assert r.status_code == 200 and r.json()["deleted"] is True
+    assert not (tmp_path / "sess1.record").exists()
+    assert client.get("/api/bundles").json() == []
+
+
+def test_delete_unknown_bundle_404(tmp_path):
+    client = TestClient(create_app(tmp_path))
+    assert client.delete("/api/bundles/nope.record").status_code == 404
+
+
 def test_unknown_bundle_404(tmp_path):
     client = TestClient(create_app(tmp_path))
     assert client.get("/api/bundles/nope.record/entries").status_code == 404

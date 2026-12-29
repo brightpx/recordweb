@@ -9,6 +9,7 @@ import uuid
 import zipfile
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import uvicorn
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
@@ -37,6 +38,10 @@ class RecordResume(BaseModel):
     url: str = ""
 
 
+class ReplayBrowserStart(BaseModel):
+    url: str = ""
+
+
 def _spawn_recorder(recordings_dir: Path, bundle_id: str, url: str, cdp: bool = False):
     bundle = recordings_dir / bundle_id
     cmd = [sys.executable, "-m", "recordweb", "record", "--url", url, "--bundle", str(bundle)]
@@ -50,6 +55,16 @@ def _spawn_mitm_chrome(recordings_dir: Path, bundle_id: str, url: str):
     bundle = recordings_dir / bundle_id
     cmd = [sys.executable, "-m", "recordweb", "mitm-chrome",
            "--bundle", str(bundle), "--listen-port", "8080"]
+    if url:
+        cmd += ["--url", url]
+    return subprocess.Popen(cmd)
+
+
+def _spawn_browser_replay(recordings_dir: Path, bundle_id: str, url: str):
+    """Open a headed Chromium replaying the recorded site (HTML, clickable)."""
+    bundle = recordings_dir / bundle_id
+    cmd = [sys.executable, "-m", "recordweb", "replay-browser",
+           "--bundle", str(bundle)]
     if url:
         cmd += ["--url", url]
     return subprocess.Popen(cmd)
@@ -276,10 +291,20 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
             state["recorder_id"] = None
         replay = state.get("replay")
         replay_running = bool(replay and replay["thread"].is_alive())
+        browser = state.get("browser_replay") or {}
+        browser_proc = browser.get("proc") if isinstance(browser, dict) else None
+        browser_running = bool(browser_proc is not None and browser_proc.poll() is None)
+        if browser and not browser_running:
+            state["browser_replay"] = None
+            state["browser_replay_bundle"] = None
+            state["browser_replay_url"] = None
         return {"running": running, "id": state.get("recorder_id"),
                 "pid": getattr(proc, "pid", None), "replay_running": replay_running,
                 "replay_port": replay["port"] if replay_running else None,
-                "replay_bundle": state.get("replay_bundle") if replay_running else None}
+                "replay_bundle": state.get("replay_bundle") if replay_running else None,
+                "browser_replay_running": browser_running,
+                "browser_replay_bundle": state.get("browser_replay_bundle") if browser_running else None,
+                "browser_replay_url": state.get("browser_replay_url") if browser_running else None}
 
     @app.post("/api/bundles/{bundle_id}/replay")
     def replay_start(bundle_id: str, strict_sequence: bool = False):
@@ -302,6 +327,69 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
             state["replay"] = None
             state["replay_bundle"] = None
         return {"stopped": stopped}
+
+    @app.post("/api/bundles/{bundle_id}/replay-browser")
+    def replay_browser_start(bundle_id: str, body: ReplayBrowserStart = ReplayBrowserStart()):
+        """Open the recorded site in a real browser window (HTML, clickable)."""
+        bundle = get_bundle(bundle_id)  # 404 check
+        current = state.get("browser_replay") or {}
+        proc = current.get("proc") if isinstance(current, dict) else None
+        if proc is not None and proc.poll() is None:
+            raise HTTPException(409, "browser replay already running")
+        start_url = body.url or bundle.manifest.get("start_url") or ""
+        stop = recordings / bundle_id / "REPLAY_STOP"
+        if stop.exists():
+            stop.unlink()
+        proc = _spawn_browser_replay(recordings, bundle_id, start_url)
+        parsed = urlsplit(start_url)
+        path = parsed.path or "/"
+        query = f"?{parsed.query}" if parsed.query else ""
+        display_url = f"http://127.0.0.1:8766{path}{query}"
+        state["browser_replay"] = {"proc": proc, "bundle": bundle_id}
+        state["browser_replay_bundle"] = bundle_id
+        state["browser_replay_url"] = display_url
+        return {"pid": getattr(proc, "pid", None), "bundle": bundle_id, "url": display_url}
+
+    @app.post("/api/bundles/{bundle_id}/replay-browser/stop")
+    def replay_browser_stop(bundle_id: str):
+        current = state.get("browser_replay") or {}
+        proc = current.get("proc") if isinstance(current, dict) else None
+        if proc is None or proc.poll() is not None:
+            state["browser_replay"] = None
+            state["browser_replay_bundle"] = None
+            state["browser_replay_url"] = None
+            return {"stopped": False}
+        bundle_dir = recordings / bundle_id
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+        (bundle_dir / "REPLAY_STOP").write_text("stop", encoding="utf-8")
+        try:
+            proc.wait(timeout=15)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        state["browser_replay"] = None
+        state["browser_replay_bundle"] = None
+        state["browser_replay_url"] = None
+        return {"stopped": True}
+
+    @app.delete("/api/bundles/{bundle_id}")
+    def delete_bundle(bundle_id: str):
+        get_bundle(bundle_id)  # 404 + .record/traversal validation
+        rec = state.get("recorder")
+        if state.get("recorder_id") == bundle_id and rec is not None and rec.poll() is None:
+            raise HTTPException(409, "bundle is currently being recorded")
+        replay = state.get("replay")
+        if state.get("replay_bundle") == bundle_id and replay is not None and replay["thread"].is_alive():
+            raise HTTPException(409, "bundle is currently being replayed")
+        browser = state.get("browser_replay") or {}
+        browser_proc = browser.get("proc") if isinstance(browser, dict) else None
+        if state.get("browser_replay_bundle") == bundle_id and browser_proc is not None and browser_proc.poll() is None:
+            raise HTTPException(409, "bundle is currently being replayed in a browser")
+        import shutil
+        shutil.rmtree(recordings / bundle_id)
+        return {"deleted": True, "id": bundle_id}
 
     @app.post("/api/bundles/import")
     async def import_zip(file: UploadFile = File(...)):

@@ -232,6 +232,23 @@ def test_wait_until_closed_tolerates_browser_killed_externally(tmp_path):
     s.wait_until_closed()  # must not raise
 
 
+def test_wait_until_closed_stops_on_stop_file(tmp_path):
+    s = BrowserReplaySession(_auth_bundle(tmp_path), headed=False)
+    stop = tmp_path / "REPLAY_STOP"
+    calls = {"n": 0}
+
+    class FakePage:
+        def is_closed(self): return False
+        def wait_for_timeout(self, ms):
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                stop.write_text("stop", encoding="utf-8")
+
+    s.page = FakePage()
+    s.wait_until_closed(stop_file=stop)  # must return, not hang
+    assert calls["n"] >= 2
+
+
 def test_browser_replay_clickable_fixture_flow(base_url, tmp_path):
     """Record the fixture with the real recorder, then open the recorded
     page in a fresh browser and click through login/seats/order — all

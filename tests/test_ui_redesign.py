@@ -41,10 +41,15 @@ def test_app_js_has_structured_inspector_and_actions(tmp_path):
     assert "pollStatus" in js
     # pollStatus must sync the mock button from server replay state
     assert "replay_port" in js and "replay_running" in js
+    # primary replay button opens the HTML web replay, API mock is secondary
+    assert "/replay-browser" in js and "เปิดเว็บ replay" in js
+    assert "browser_replay_running" in js
     # global progress + busy-button handling wired through apiFetch/setBusy
     assert "apiFetch" in js and "setBusy" in js and "progressBump" in js
     # skeleton placeholders shown while bundles/detail are loading
     assert "renderSkeletons" in js and "skeleton" in js
+    # per-card delete button in the sidebar (two-step inline confirm)
+    assert "delete-btn" in js and "DELETE" in js
     # bundle detail fetches run in parallel, not sequentially
     assert "Promise.all" in js
     assert "alert(" not in js  # toasts instead of modal alerts

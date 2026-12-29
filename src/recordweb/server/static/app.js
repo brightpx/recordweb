@@ -2,6 +2,7 @@ const $ = (s) => document.querySelector(s);
 let current = null, allEntries = [], catalogData = null;
 let selectedSeq = null, templateSeqs = null, templateLabel = "";
 let replayInfo = null; // {bundle, url, port} synced from server status
+let browserReplayInfo = null; // {bundle, url} HTML web replay, synced from server status
 
 // ── global progress + busy helpers ───────────────────────────────────
 let pendingOps = 0;
@@ -102,6 +103,42 @@ async function loadBundles() {
       li.querySelector(".bid").textContent = b.id;
       li.querySelector(".bmeta").textContent = `${when} · ${b.stats.entries ?? "?"} entries · ${b.start_url || ""}`;
       li.onclick = () => openBundle(b.id);
+      // Per-card delete (two-step inline confirm on the button itself).
+      const delBtn = document.createElement("button");
+      delBtn.className = "btn ghost delete-btn"; delBtn.textContent = "🗑";
+      delBtn.title = "ลบบันเดิลนี้";
+      delBtn.onclick = async (ev) => {
+        ev.stopPropagation();
+        if (delBtn.dataset.confirm !== "1") {
+          delBtn.dataset.confirm = "1"; delBtn.textContent = "ยืนยันลบ?";
+          delBtn.classList.add("danger");
+          setTimeout(() => {
+            if (delBtn.isConnected) {
+              delBtn.dataset.confirm = ""; delBtn.textContent = "🗑";
+              delBtn.classList.remove("danger");
+            }
+          }, 3000);
+          return;
+        }
+        setBusy(delBtn, true);
+        try {
+          const r = await apiFetch(`/api/bundles/${b.id}`, { method: "DELETE" });
+          if (!r.ok) { toast("ลบไม่สำเร็จ: " + (await r.text())); return; }
+          toast(`ลบ ${b.id} แล้ว`);
+          if (current === b.id) {
+            current = null; selectedSeq = null; templateSeqs = null;
+            $("#detail").hidden = true; $("#empty-state").hidden = false;
+            if (replayInfo && replayInfo.bundle === b.id) replayInfo = null;
+            if (browserReplayInfo && browserReplayInfo.bundle === b.id) browserReplayInfo = null;
+          }
+          loadBundles();
+        } finally {
+          delBtn.dataset.confirm = "";
+          setBusy(delBtn, false);
+          delBtn.textContent = "🗑"; delBtn.classList.remove("danger");
+        }
+      };
+      li.append(delBtn);
       ul.append(li);
     });
   } finally { setBusy(btn, false); }
@@ -200,33 +237,63 @@ function renderExports() {
 
 function renderReplay() {
   const area = $("#replay-area"); area.innerHTML = "";
-  const isThis = replayInfo && replayInfo.bundle === current;
-  const btn = document.createElement("button");
-  btn.className = "btn " + (isThis ? "danger" : "primary");
-  btn.textContent = isThis ? "■ หยุด mock replay" : "▶ เปิด mock replay (offline)";
-  btn.onclick = async () => {
-    setBusy(btn, true, isThis ? "กำลังหยุด…" : "กำลังเปิด…");
+  const isApiThis = replayInfo && replayInfo.bundle === current;
+  const isWebThis = browserReplayInfo && browserReplayInfo.bundle === current;
+
+  // Primary: real HTML web replay in a browser window (clickable, offline)
+  const webBtn = document.createElement("button");
+  webBtn.className = "btn " + (isWebThis ? "danger" : "primary");
+  webBtn.textContent = isWebThis ? "■ ปิดเว็บ replay (HTML)" : "🌐 เปิดเว็บ replay (HTML)";
+  webBtn.onclick = async () => {
+    setBusy(webBtn, true, isWebThis ? "กำลังปิด…" : "กำลังเปิดเว็บ…");
     try {
-      if (isThis) {
+      if (isWebThis) {
+        await apiFetch(`/api/bundles/${current}/replay-browser/stop`, { method: "POST" });
+        browserReplayInfo = null; renderReplay(); toast("ปิดเว็บ replay แล้ว");
+      } else {
+        const r = await (await apiFetch(`/api/bundles/${current}/replay-browser`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })).json();
+        if (!r.url) { toast("เปิดเว็บ replay ไม่สำเร็จ: " + JSON.stringify(r)); return; }
+        browserReplayInfo = { bundle: current, url: r.url };
+        renderReplay(); toast("เปิดเว็บ replay ที่ " + r.url + " — คลิกหน้าเว็บได้เลย");
+      }
+    } finally { setBusy(webBtn, false); }
+  };
+  area.append(webBtn);
+
+  // Secondary: API-only mock server (JSON responses, no page rendering)
+  const apiBtn = document.createElement("button");
+  apiBtn.className = "btn ghost" + (isApiThis ? " danger" : "");
+  apiBtn.textContent = isApiThis ? "■ หยุด API mock" : "API mock (JSON)";
+  apiBtn.onclick = async () => {
+    setBusy(apiBtn, true, isApiThis ? "กำลังหยุด…" : "กำลังเปิด…");
+    try {
+      if (isApiThis) {
         await apiFetch(`/api/bundles/${current}/replay/stop`, { method: "POST" });
-        replayInfo = null; renderReplay(); toast("หยุด mock replay แล้ว");
+        replayInfo = null; renderReplay(); toast("หยุด API mock แล้ว");
       } else {
         const r = await (await apiFetch(`/api/bundles/${current}/replay`, { method: "POST" })).json();
-        if (!r.url) { toast("เปิด replay ไม่สำเร็จ: " + JSON.stringify(r)); return; }
+        if (!r.url) { toast("เปิด API mock ไม่สำเร็จ: " + JSON.stringify(r)); return; }
         replayInfo = { bundle: current, url: r.url, port: r.port };
-        renderReplay(); toast("mock replay เปิดที่ " + r.url);
+        renderReplay(); toast("API mock เปิดที่ " + r.url);
       }
-    } finally { setBusy(btn, false); }
+    } finally { setBusy(apiBtn, false); }
   };
-  area.append(btn);
-  if (isThis) {
+  area.append(apiBtn);
+
+  if (isWebThis) {
+    const s = document.createElement("span"); s.className = "replay-url"; s.textContent = browserReplayInfo.url;
+    area.append(s);
+  }
+  if (isApiThis) {
     const s = document.createElement("span"); s.className = "replay-url"; s.textContent = replayInfo.url;
     const copy = document.createElement("button"); copy.className = "btn ghost"; copy.textContent = "คัดลอก URL";
     copy.onclick = () => navigator.clipboard?.writeText(replayInfo.url).then(() => toast("คัดลอก URL แล้ว"));
     area.append(s, copy);
-  } else {
+  }
+  if (!isWebThis && !isApiThis) {
     const s = document.createElement("span"); s.className = "muted";
-    s.textContent = "ตอบ response ที่บันทึกไว้เท่านั้น ไม่ยิงเน็ตจริง"; area.append(s);
+    s.textContent = "เว็บ replay = หน้าเว็บ HTML จริงจาก recording คลิกได้ · API mock = ตอบ JSON อย่างเดียว";
+    area.append(s);
   }
 }
 
@@ -364,6 +431,16 @@ async function pollStatus() {
       }
     } else if (replayInfo) {
       replayInfo = null;
+      renderReplay();
+    }
+    if (s.browser_replay_running && s.browser_replay_bundle) {
+      if (!browserReplayInfo || browserReplayInfo.bundle !== s.browser_replay_bundle
+          || browserReplayInfo.url !== s.browser_replay_url) {
+        browserReplayInfo = { bundle: s.browser_replay_bundle, url: s.browser_replay_url };
+        renderReplay();
+      }
+    } else if (browserReplayInfo) {
+      browserReplayInfo = null;
       renderReplay();
     }
   } catch (_) { /* server down: keep UI as-is */ }
