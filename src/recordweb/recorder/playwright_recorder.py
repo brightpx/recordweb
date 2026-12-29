@@ -10,6 +10,7 @@ import json
 import shutil
 import threading
 import time
+import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -78,7 +79,9 @@ class RecorderSession:
         self.cdp_url = cdp_url
         self._external = cdp_url is not None
         self._tracing_started = False
+        self._profile_explicit = profile_dir is not None
         self.profile_dir = Path(profile_dir) if profile_dir else self.root.parent / "profile"
+        self._launched_chrome_proc = None
         self.viewport = {"width": viewport[0], "height": viewport[1]}
         self.writer = BundleWriter(self.root, meta={
             "start_url": start_url,
@@ -109,12 +112,39 @@ class RecorderSession:
         self._shot = 0
         self.stopped = False
 
+    def _connect_cdp(self):
+        """Attach to a running Chrome via CDP; if none is listening on the
+        port yet, launch a normal Chrome window (own profile) ourselves
+        and retry — pressing record with CDP ticked must not just die."""
+        try:
+            return self._pw.chromium.connect_over_cdp(self.cdp_url)
+        except Exception:
+            pass
+        from recordweb.recorder.chrome_launcher import launch_chrome
+        parsed = urlsplit(self.cdp_url)
+        port = parsed.port or 9222
+        profile = self.profile_dir if self._profile_explicit else self.root.parent / "chrome-profile"
+        # Launch with a blank tab on purpose: if Chrome opens the start
+        # URL immediately, the first page load finishes before we attach
+        # and bind request handlers, losing every initial request. The
+        # caller navigates after binding (see start()).
+        self._launched_chrome_proc = launch_chrome(profile, port=port, url=None)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(self.cdp_url.rstrip("/") + "/json/version", timeout=2) as r:
+                    if r.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.5)
+        return self._pw.chromium.connect_over_cdp(self.cdp_url)
+
     # -- lifecycle ---------------------------------------------------------
     def start(self):
         self._start_mono = time.monotonic()
         self._pw = sync_playwright().start()
         if self._external:
-            self.browser = self._pw.chromium.connect_over_cdp(self.cdp_url)
+            self.browser = self._connect_cdp()
             contexts = self.browser.contexts
             self.context = contexts[0] if contexts else self.browser.new_context()
         else:
@@ -165,7 +195,7 @@ class RecorderSession:
         self._bind_page(self.page)  # guarded against double-binding inside
         # External browser: never navigate away from a page the user already
         # opened; only navigate a blank tab to the start URL.
-        if self.start_url and (not self._external or self.page.url in ("", "about:blank")):
+        if self.start_url and (not self._external or self.page.url in ("", "about:blank", "chrome://new-tab-page/")):
             try:
                 self.page.goto(self.start_url, wait_until="load", timeout=30000)
             except Exception:
@@ -377,11 +407,21 @@ class RecorderSession:
             if stop_file.exists():
                 break
             try:
-                pages = self.context.pages
-                if not pages:
-                    break
-                pages[0].wait_for_timeout(int(poll_interval * 1000))
+                pages = [p for p in self.context.pages
+                         if p.url.startswith(("http://", "https://", "about:blank"))]
             except Exception:
+                break
+            if not pages:
+                break
+            pumped = False
+            for candidate in pages:
+                try:
+                    candidate.wait_for_timeout(int(poll_interval * 1000))
+                    pumped = True
+                    break
+                except Exception:
+                    continue
+            if not pumped:
                 break
 
     def request_stop(self):

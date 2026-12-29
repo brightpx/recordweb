@@ -132,6 +132,31 @@ def test_cdp_attach_records_and_leaves_browser_running(base_url, tmp_path):
             proc.kill()
 
 
+def test_cdp_record_autolaunches_chrome_when_none_running(base_url, tmp_path):
+    """Pressing record with CDP ticked (but no Chrome with a debugging
+    port running) must launch Chrome itself instead of dying instantly."""
+    if not find_chrome():
+        pytest.skip("Chrome not installed on this machine")
+    port = _free_port()
+    root = tmp_path / "auto.record"
+    rec = RecorderSession(root, base_url, headed=True,
+                          cdp_url=f"http://127.0.0.1:{port}")
+    try:
+        rec.start()  # must auto-launch Chrome + attach, not raise
+        assert rec.page.url.startswith(base_url.rstrip("/")), rec.page.url
+        rec.page.wait_for_timeout(1500)
+    finally:
+        try:
+            rec.stop()
+        except Exception:
+            pass
+        launched = getattr(rec, "_launched_chrome_proc", None)
+        if launched is not None:
+            launched.terminate()
+    bundle = read_bundle(root)
+    assert len(bundle.entries()) >= 1
+
+
 def test_server_record_start_cdp_passthrough(tmp_path, monkeypatch):
     seen = {}
 

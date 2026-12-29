@@ -54,7 +54,12 @@ def _spawn_recorder(recordings_dir: Path, bundle_id: str, url: str, cdp: bool = 
         cmd.append("--cdp")
     if click_mode:
         cmd.append("--click-mode")
-    return subprocess.Popen(cmd)
+    bundle.mkdir(parents=True, exist_ok=True)
+    log = open(bundle / "recorder.log", "ab")
+    try:
+        return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+    finally:
+        log.close()
 
 
 def _spawn_mitm_chrome(recordings_dir: Path, bundle_id: str, url: str, click_mode: bool = False):
