@@ -147,6 +147,35 @@ def test_resume_mitm_mode_spawns_and_clears_stale_stop(tmp_path, monkeypatch):
     assert client.get("/api/record/status").json()["running"] is True
 
 
+def test_resume_opens_at_last_page_url(tmp_path, monkeypatch):
+    """Resume should reopen the browser at the last page the bundle
+    recorded (จุดเดิมที่ค้างไว้), not the bundle's first URL."""
+    w = BundleWriter(tmp_path / "sess2.record", meta={"start_url": "http://orig/first"})
+    for seq, url in ((1, "http://orig/first"), (2, "http://orig/last")):
+        w.append_entry({
+            "id": str(seq), "seq": seq, "startedDateTime": "t",
+            "request": {"method": "GET", "url": url, "headers": []},
+            "response": {"status": 200, "headers": [], "content": {"mimeType": "text/html"}},
+            "resourceType": "document"}, resp_body=b"<!DOCTYPE html><html></html>")
+    w.finalize()
+    seen = {}
+
+    class FakeProc:
+        pid = 556
+        def poll(self): return None
+        def wait(self, timeout=None): return 0
+
+    def fake_spawn_mitm(recordings_dir, bundle_id, url, click_mode=False):
+        seen["url"] = url
+        return FakeProc()
+
+    monkeypatch.setattr(server_app, "_spawn_mitm_chrome", fake_spawn_mitm)
+    client = TestClient(create_app(tmp_path))
+    r = client.post("/api/record/resume", json={"id": "sess2.record", "mode": "mitm"})
+    assert r.status_code == 200, r.text
+    assert seen["url"] == "http://orig/last"
+
+
 def test_resume_unknown_bundle_404_and_bad_mode_400(tmp_path):
     _make_bundle(tmp_path)
     client = TestClient(create_app(tmp_path))

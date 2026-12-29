@@ -209,6 +209,24 @@ def create_app(recordings_dir) -> FastAPI:
         except Exception:
             return ""
 
+    def _last_page_url(bundle):
+        """URL of the most recent HTML document in the bundle — where a
+        resumed session should reopen the browser (จุดเดิมที่ค้างไว้)."""
+        try:
+            for e in reversed(bundle.entries()):
+                req = e.get("request") or {}
+                if (req.get("method") or "").upper() != "GET":
+                    continue
+                mime = (((e.get("response") or {}).get("content") or {}).get("mimeType") or "").lower()
+                if "html" not in mime and (e.get("resourceType") or "").lower() != "document":
+                    continue
+                u = req.get("url") or ""
+                if u.startswith(("http://", "https://")):
+                    return u
+        except Exception:
+            pass
+        return ""
+
     @app.get("/", response_class=PlainTextResponse)
     def index():
         return FileResponse(_STATIC / "index.html", media_type="text/html")
@@ -361,7 +379,7 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         proc = state.get("recorder")
         if proc is not None and proc.poll() is None:
             raise HTTPException(409, "a recording is already running")
-        url = body.url or bundle.manifest.get("start_url") or ""
+        url = body.url or _last_page_url(bundle) or bundle_start_url(bundle)
         stop = recordings / body.id / "STOP"
         if stop.exists():
             stop.unlink()  # stale STOP from the previous session
