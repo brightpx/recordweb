@@ -3,6 +3,7 @@ let current = null, allEntries = [], catalogData = null;
 let selectedSeq = null, templateSeqs = null, templateLabel = "";
 let replayInfo = null; // {bundle, url, port} synced from server status
 let browserReplayInfo = null; // {bundle, url} HTML web replay, synced from server status
+let recordingRunning = false; // synced from server status; drives resume/stop button
 
 // ── global progress + busy helpers ───────────────────────────────────
 let pendingOps = 0;
@@ -487,6 +488,20 @@ async function pollStatus() {
     const startBtn = $("#start"), stopBtn = $("#stop");
     const startBusy = startBtn.classList.contains("busy");
     const stopBusy = stopBtn.classList.contains("busy");
+    recordingRunning = !!s.running;
+    // While a recording is running, the resume button must act as stop.
+    const resumeBtn = $("#resume-btn");
+    if (resumeBtn && !resumeBtn.classList.contains("busy")) {
+      if (s.running) {
+        resumeBtn.textContent = "■ หยุดบันทึก";
+        resumeBtn.classList.add("danger"); resumeBtn.classList.remove("primary");
+        resumeBtn.title = "หยุดการบันทึกที่กำลังรันอยู่";
+      } else {
+        resumeBtn.textContent = "▶ บันทึกต่อ";
+        resumeBtn.classList.add("primary"); resumeBtn.classList.remove("danger");
+        resumeBtn.title = "";
+      }
+    }
     if (s.running) {
       pill.classList.add("running"); pill.classList.remove("idle");
       txt.textContent = `กำลังบันทึก ${s.id || ""}`;
@@ -545,14 +560,15 @@ $("#start").onclick = async () => {
     toast(`กำลังบันทึก ${d.id} — ทำ flow ในหน้าต่างเบราว์เซอร์`);
   } finally { setBusy(btn, false); pollStatus(); }
 };
-$("#stop").onclick = async () => {
-  const btn = $("#stop");
-  setBusy(btn, true, "กำลังหยุด…");
+async function stopRecording(btn) {
+  const b = btn || $("#stop");
+  setBusy(b, true, "กำลังหยุด…");
   try {
     await apiFetch("/api/record/stop", { method: "POST" });
     toast("หยุดบันทึกแล้ว");
-  } finally { setBusy(btn, false); pollStatus(); loadBundles(); }
-};
+  } finally { setBusy(b, false); pollStatus(); loadBundles(); }
+}
+$("#stop").onclick = () => stopRecording($("#stop"));
 
 async function resumeRecording(id, mode, clickMode) {
   const btn = $("#resume-btn");
@@ -564,7 +580,10 @@ async function resumeRecording(id, mode, clickMode) {
     toast(`กำลังบันทึกต่อ ${d.id} (${d.mode}) — ทำ flow ในหน้าต่าง Chrome ที่เปิดให้`);
   } finally { setBusy(btn, false); pollStatus(); }
 }
-$("#resume-btn").onclick = () => { if (current) resumeRecording(current, $("#resume-mode").value, $("#resume-click-mode").checked); };
+$("#resume-btn").onclick = () => {
+  if (recordingRunning) { stopRecording($("#resume-btn")); return; }
+  if (current) resumeRecording(current, $("#resume-mode").value, $("#resume-click-mode").checked);
+};
 $("#refresh").onclick = loadBundles;
 $("#import-file").addEventListener("change", async (e) => {
   const f = e.target.files[0]; if (!f) return;
