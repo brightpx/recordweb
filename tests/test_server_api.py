@@ -247,8 +247,10 @@ def test_list_bundles_derives_start_url_when_manifest_empty(tmp_path):
     e, body = _entry(5, "GET", "https://shop.example/th", "text/html", "document",
                      b"<!DOCTYPE html><html></html>")
     w.append_entry(e, resp_body=body)
-    for j, seq in enumerate((6, 7)):
-        e, body = _entry(seq, "POST", f"https://shop.example/api/x{j}", "application/json", "fetch", b"{}")
+    for j, seq in enumerate((6, 7, 8, 9, 10)):
+        # API traffic lives on a subdomain: the site's registrable domain,
+        # not the document hostname alone, must win the host vote.
+        e, body = _entry(seq, "POST", f"https://api.shop.example/api/x{j}", "application/json", "fetch", b"{}")
         w.append_entry(e, resp_body=body)
     w.finalize()
     client = TestClient(create_app(tmp_path))

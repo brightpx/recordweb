@@ -181,8 +181,13 @@ def create_app(recordings_dir) -> FastAPI:
         try:
             from collections import Counter
             entries = bundle.entries()
-            host_counts = Counter(
-                urlsplit((e.get("request") or {}).get("url") or "").hostname or ""
+
+            def _domain(host: str) -> str:
+                parts = [p for p in (host or "").split(".") if p]
+                return ".".join(parts[-2:]) if len(parts) > 2 else host
+
+            domain_counts = Counter(
+                _domain(urlsplit((e.get("request") or {}).get("url") or "").hostname or "")
                 for e in entries
                 if ((e.get("request") or {}).get("url") or "").startswith(("http://", "https://")))
             cands = []
@@ -200,11 +205,16 @@ def create_app(recordings_dir) -> FastAPI:
                 depth = len([s for s in parsed.path.split("/") if s])
                 cands.append((depth, e.get("seq", 0), u, parsed.hostname or ""))
             if cands:
-                # Main host = most entries overall (tracker pixels can
-                # outnumber real HTML documents on their own host).
-                host = max({c[3] for c in cands}, key=lambda h: host_counts.get(h, 0))
-                cands = sorted(c for c in cands if c[3] == host)
-                return cands[0][2]
+                # Main site = registrable domain with most entries overall
+                # (its API/CDN subdomains included; tracker pixels on
+                # their own domain can outnumber real HTML documents).
+                domain = max({_domain(c[3]) for c in cands},
+                             key=lambda d: domain_counts.get(d, 0))
+                pool = [c for c in cands if _domain(c[3]) == domain]
+                # Shallowest clean URL first (query-laden tracker/beacon
+                # URLs lose to plain page paths at the same depth).
+                pool.sort(key=lambda c: (c[0], 1 if urlsplit(c[2]).query else 0, c[1]))
+                return pool[0][2]
             return ((entries[0].get("request") or {}).get("url") or "") if entries else ""
         except Exception:
             return ""
