@@ -782,15 +782,23 @@ async function pollStatus() {
           const when = asess.updated_at
             ? new Date(asess.updated_at).toLocaleString("th-TH", { dateStyle: "short", timeStyle: "short" })
             : "";
+          const sessRunning = !!(asess.in_progress && s.agent_running);
+          const sessInterrupted = !!(asess.in_progress && !s.agent_running);
+          const head = sessRunning
+            ? `⏳ กำลังทำงาน — บันทึกเซสชันระหว่างดำเนินการ (${asess.turns || 0} งานที่จบ)`
+            : sessInterrupted
+              ? `⏸ หยุด/ค้างกลางคัน — บันทึกเซสชันไว้แล้ว (${asess.turns || 0} งานที่จบ)`
+              : `💾 บันทึกเซสชันไว้แล้ว: ${asess.turns || 1} งาน`;
           agentSessionEl.textContent =
-            `💾 บันทึกเซสชันไว้แล้ว: ${asess.turns || 1} งาน` +
-            (when ? ` · อัปเดต ${when}` : "") +
+            head +
+            (when ? ` · ${(sessRunning || sessInterrupted) ? "เริ่ม" : "อัปเดต"} ${when}` : "") +
             (asess.has_browser_state ? " · คุกกี้/localStorage บันทึกไว้" : "") +
-            (asess.last_task ? ` · ล่าสุด: ${String(asess.last_task).slice(0, 80)}` : "");
+            (asess.last_task ? ` · ${sessRunning ? "กำลังทำ" : sessInterrupted ? "ค้างที่" : "ล่าสุด"}: ${String(asess.last_task).slice(0, 80)}` : "");
           agentSessionEl.classList.add("saved");
+          agentSessionEl.classList.toggle("pending", sessRunning || sessInterrupted);
         } else {
           agentSessionEl.textContent = "💾 ยังไม่มีเซสชันที่บันทึกไว้ — งานแรกจะเริ่มเซสชันใหม่";
-          agentSessionEl.classList.remove("saved");
+          agentSessionEl.classList.remove("saved", "pending");
         }
       }
       const agentBusy = agentStartBtn.classList.contains("busy") || agentStopBtn.classList.contains("busy");

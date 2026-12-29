@@ -88,6 +88,7 @@ h2{font-size:1rem;margin:0 0 .6rem} h3{font-size:.9rem;margin:0 0 .5rem;color:va
 textarea.input{font-family:inherit;resize:vertical}
 .session-info{font-size:.8rem;color:var(--muted);background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:.4rem .6rem;margin:.35rem 0}
 .session-info.saved{color:var(--good);border-color:rgba(52,211,153,.35)}
+.session-info.saved.pending{color:var(--warn);border-color:rgba(251,191,36,.4)}
 #agent-log{height:min(58vh,620px);overflow:auto;font-size:.8rem;line-height:1.55;background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:.6rem .7rem;white-space:pre-wrap;word-break:break-word}
 .agent-result{border:1px solid var(--border);background:var(--bg2);border-radius:10px;padding:.7rem .8rem;margin:.5rem 0;font-size:.88rem;line-height:1.55;word-break:break-word}
 .agent-result-head{font-weight:700;color:var(--accent2);margin-bottom:.4rem}

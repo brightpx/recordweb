@@ -41,8 +41,9 @@ class FakeBrowser:
         self.stop_calls = 0
 
     async def start(self):
-        self.start_calls += 1
-        self.name = "fake-browser"
+        if self.name is None:  # idempotent like browser-use's Browser.start
+            self.start_calls += 1
+            self.name = "fake-browser"
 
     async def stop(self):
         self.stop_calls += 1
@@ -244,8 +245,8 @@ def test_failed_run_does_not_clobber_saved_session(tmp_path, monkeypatch):
     asyncio.run(runner.run_task("https://shop.test/", "first",
                                 llm=object(), session_dir=session_dir))
     hist_before = (session_dir / "history.json").read_bytes()
-    meta_before = (session_dir / "session.json").read_text(encoding="utf-8")
-    state_before = (session_dir / "browser_state.json").read_text(encoding="utf-8")
+    meta_before = json.loads((session_dir / "session.json").read_text(encoding="utf-8"))
+    state_before = json.loads((session_dir / "browser_state.json").read_text(encoding="utf-8"))
 
     made, restore_calls, _ = _patch_runner(monkeypatch, fail_empty=True)
     r2 = asyncio.run(runner.run_task("https://shop.test/", "second",
@@ -257,8 +258,13 @@ def test_failed_run_does_not_clobber_saved_session(tmp_path, monkeypatch):
     assert made[0].browser.stop_calls == 1
     assert len(restore_calls) == 1
     assert (session_dir / "history.json").read_bytes() == hist_before
-    assert (session_dir / "session.json").read_text(encoding="utf-8") == meta_before
-    assert (session_dir / "browser_state.json").read_text(encoding="utf-8") == state_before
+    meta_after = json.loads((session_dir / "session.json").read_text(encoding="utf-8"))
+    # run start was recorded, but the last completed turn stays intact
+    assert meta_after["in_progress"] is True
+    assert meta_after["pending_task"] == "second"
+    for k in ("turns", "last_task", "last_url", "session_id"):
+        assert meta_after[k] == meta_before[k]
+    assert json.loads((session_dir / "browser_state.json").read_text(encoding="utf-8")) == state_before
 
 
 def test_resume_exception_does_not_overwrite_saved_session(tmp_path, monkeypatch):
@@ -267,7 +273,7 @@ def test_resume_exception_does_not_overwrite_saved_session(tmp_path, monkeypatch
     asyncio.run(runner.run_task("https://shop.test/", "first",
                                 llm=object(), session_dir=session_dir))
     hist_before = (session_dir / "history.json").read_bytes()
-    meta_before = (session_dir / "session.json").read_text(encoding="utf-8")
+    meta_before = json.loads((session_dir / "session.json").read_text(encoding="utf-8"))
     state_before = (session_dir / "browser_state.json").read_text(encoding="utf-8")
 
     made = []
@@ -294,10 +300,236 @@ def test_resume_exception_does_not_overwrite_saved_session(tmp_path, monkeypatch
                                     resume=True))
     # the restored pre-run transcript must not be re-saved as a new turn
     assert (session_dir / "history.json").read_bytes() == hist_before
-    assert (session_dir / "session.json").read_text(encoding="utf-8") == meta_before
+    meta_after = json.loads((session_dir / "session.json").read_text(encoding="utf-8"))
+    assert meta_after["in_progress"] is True
+    assert meta_after["pending_task"] == "second"
+    for k in ("turns", "last_task", "last_url", "session_id"):
+        assert meta_after[k] == meta_before[k]
     assert (session_dir / "browser_state.json").read_text(encoding="utf-8") == state_before
     assert made[0].closed is True
     assert made[0].browser.stop_calls == 1
+
+
+def test_session_metadata_saved_at_run_start_before_completion(tmp_path, monkeypatch):
+    session_dir = tmp_path / "agent-session"
+    seen = {}
+    made = []
+
+    def fake_make_agent(task, url, llm, headed=True, use_vision=True, keep_alive=True):
+        agent = FakeAgent(FakeBrowser())
+        orig_run = agent.run
+
+        async def inspecting_run(max_steps=50):
+            seen["meta_start"] = json.loads(
+                (session_dir / "session.json").read_text(encoding="utf-8"))
+            seen["history_exists"] = (session_dir / "history.json").exists()
+            seen["bstate_start"] = json.loads(
+                (session_dir / "browser_state.json").read_text(encoding="utf-8"))
+            return await orig_run(max_steps)
+
+        agent.run = inspecting_run
+        made.append(agent)
+        return agent
+
+    async def fake_capture(browser):
+        return {"cookies": [{"name": "sid", "value": "early", "domain": "shop.test",
+                             "path": "/", "session": True, "expires": -1}],
+                "origins": {}}
+
+    monkeypatch.setattr(runner, "_make_agent", fake_make_agent)
+    monkeypatch.setattr(runner, "_capture_browser_state", fake_capture)
+    r = asyncio.run(runner.run_task("https://shop.test/", "long login task",
+                                    llm=object(), session_dir=session_dir))
+    assert r["session_saved"] is True
+    m = seen["meta_start"]
+    assert m["in_progress"] is True
+    assert m["pending_task"] == "long login task"
+    assert m["pending_url"] == "https://shop.test/"
+    assert m["turns"] == 0
+    assert m["session_id"]
+    assert m["started_at"]
+    assert seen["history_exists"] is True
+    # initial browser snapshot is taken before the agent task completes
+    assert seen["bstate_start"]["cookies"][0]["value"] == "early"
+    final_meta = json.loads((session_dir / "session.json").read_text(encoding="utf-8"))
+    assert final_meta["in_progress"] is False
+    assert final_meta["turns"] == 1
+    assert final_meta["last_task"] == "long login task"
+    assert "pending_task" not in final_meta
+    assert final_meta["session_id"] == m["session_id"]
+
+
+def test_aborted_fresh_run_persists_finally_browser_snapshot(tmp_path, monkeypatch):
+    session_dir = tmp_path / "agent-session"
+    calls = {"n": 0}
+
+    async def capture(browser):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"cookies": [], "origins": {}}  # early snapshot: not logged in
+        return {"cookies": [{"name": "sid", "value": "late", "domain": "shop.test",
+                             "path": "/"}], "origins": {}}
+
+    def fake_make_agent(task, url, llm, headed=True, use_vision=True, keep_alive=True):
+        agent = FakeAgent(FakeBrowser())
+
+        async def boom(max_steps=50):
+            await agent.browser.start()
+            raise RuntimeError("network died")
+
+        agent.run = boom
+        return agent
+
+    monkeypatch.setattr(runner, "_make_agent", fake_make_agent)
+    monkeypatch.setattr(runner, "_capture_browser_state", capture)
+    with pytest.raises(RuntimeError, match="network died"):
+        asyncio.run(runner.run_task("https://shop.test/", "login", llm=object(),
+                                    session_dir=session_dir))
+    assert calls["n"] >= 2
+    state = json.loads((session_dir / "browser_state.json").read_text(encoding="utf-8"))
+    assert state["cookies"][0]["value"] == "late"
+    meta = json.loads((session_dir / "session.json").read_text(encoding="utf-8"))
+    assert meta["in_progress"] is True and meta["turns"] == 0
+
+
+def test_periodic_browser_snapshot_saved_during_long_run(tmp_path, monkeypatch):
+    monkeypatch.setenv("RW_SESSION_SNAPSHOT_INTERVAL", "0.02")
+    session_dir = tmp_path / "agent-session"
+    seq = {"n": 0}
+    mid = {}
+    made = []
+
+    async def fake_capture(browser):
+        seq["n"] += 1
+        return {"cookies": [{"name": "sid", "value": f"v{seq['n']}",
+                             "domain": "x.test", "path": "/"}], "origins": {}}
+
+    def fake_make_agent(task, url, llm, headed=True, use_vision=True, keep_alive=True):
+        agent = FakeAgent(FakeBrowser())
+        orig_run = agent.run
+
+        async def slow_run(max_steps=50):
+            await asyncio.sleep(0.25)
+            mid["state"] = json.loads(
+                (session_dir / "browser_state.json").read_text(encoding="utf-8"))
+            mid["meta"] = json.loads(
+                (session_dir / "session.json").read_text(encoding="utf-8"))
+            return await orig_run(max_steps)
+
+        agent.run = slow_run
+        made.append(agent)
+        return agent
+
+    monkeypatch.setattr(runner, "_make_agent", fake_make_agent)
+    monkeypatch.setattr(runner, "_capture_browser_state", fake_capture)
+    r = asyncio.run(runner.run_task("https://shop.test/", "slow task",
+                                    llm=object(), session_dir=session_dir))
+    # initial snapshot is v1, periodic snapshots advanced while the task ran
+    assert mid["state"]["cookies"][0]["value"] != "v1"
+    assert mid["meta"]["in_progress"] is True
+    assert seq["n"] >= 3
+    final_state = json.loads(
+        (session_dir / "browser_state.json").read_text(encoding="utf-8"))
+    assert final_state["cookies"][0]["value"] == f"v{seq['n']}"
+    assert r["session_saved"] is True
+
+
+def test_interrupted_fresh_run_preserves_pending_session_and_restores_cookies(
+        tmp_path, monkeypatch):
+    session_dir = tmp_path / "agent-session"
+    made = []
+
+    def fail_make_agent(task, url, llm, headed=True, use_vision=True, keep_alive=True):
+        agent = FakeAgent(FakeBrowser())
+
+        async def boom(max_steps=50):
+            await asyncio.sleep(0.02)
+            raise RuntimeError("killed mid-run")
+
+        agent.run = boom
+        made.append(agent)
+        return agent
+
+    async def fake_capture(browser):
+        return {"cookies": [{"name": "sid", "value": "abc", "domain": "shop.test",
+                             "path": "/", "session": True, "expires": -1}],
+                "origins": {}}
+
+    monkeypatch.setattr(runner, "_make_agent", fail_make_agent)
+    monkeypatch.setattr(runner, "_capture_browser_state", fake_capture)
+    with pytest.raises(RuntimeError, match="killed mid-run"):
+        asyncio.run(runner.run_task("https://shop.test/", "login please",
+                                    llm=object(), session_dir=session_dir))
+    pending = json.loads((session_dir / "session.json").read_text(encoding="utf-8"))
+    assert pending["in_progress"] is True
+    assert pending["pending_task"] == "login please"
+    assert pending["turns"] == 0
+    assert json.loads((session_dir / "history.json").read_text(encoding="utf-8")) == []
+    assert json.loads((session_dir / "browser_state.json").read_text(encoding="utf-8"))[
+        "cookies"][0]["name"] == "sid"
+
+    # continuing a crashed fresh session restores the browser cookies even
+    # though there is no completed conversation transcript yet
+    made2, restore_calls, _ = _patch_runner(monkeypatch)
+    r2 = asyncio.run(runner.run_task("https://shop.test/", "do the thing",
+                                     llm=object(), session_dir=session_dir,
+                                     resume=True))
+    assert r2["resumed"] is True
+    assert r2["session_saved"] is True
+    assert r2["session_turns"] == 1
+    assert len(restore_calls) == 1
+    assert restore_calls[0][1]["cookies"][0]["name"] == "sid"
+    a2 = made2[0]
+    run_call = next(c for c in a2.calls if c[0] == "run")
+    assert run_call[2] is False  # no prior conversation to continue
+    assert run_call[3] == []
+    assert all(c[0] != "add_new_task" for c in a2.calls)
+    final_meta = json.loads((session_dir / "session.json").read_text(encoding="utf-8"))
+    assert final_meta["in_progress"] is False
+    assert final_meta["turns"] == 1 and final_meta["last_task"] == "do the thing"
+
+
+def test_new_session_resets_saved_state_at_run_start(tmp_path, monkeypatch):
+    session_dir = tmp_path / "agent-session"
+    _patch_runner(monkeypatch)
+    asyncio.run(runner.run_task("https://shop.test/", "old task",
+                                llm=object(), session_dir=session_dir))
+    seen = {}
+
+    async def empty_capture(browser):
+        return {"cookies": [], "origins": {}}
+
+    def fake_make_agent(task, url, llm, headed=True, use_vision=True, keep_alive=True):
+        agent = FakeAgent(FakeBrowser())
+
+        async def abort_run(max_steps=50):
+            await agent.browser.start()
+            seen["meta"] = json.loads(
+                (session_dir / "session.json").read_text(encoding="utf-8"))
+            seen["meta"]["_document"] = None
+            seen["history"] = json.loads(
+                (session_dir / "history.json").read_text(encoding="utf-8"))
+            seen["old_state_exists"] = (session_dir / "browser_state.json").exists()
+            raise RuntimeError("new run aborted")
+
+        agent.run = abort_run
+        return agent
+
+    monkeypatch.setattr(runner, "_make_agent", fake_make_agent)
+    monkeypatch.setattr(runner, "_capture_browser_state", empty_capture)
+    with pytest.raises(RuntimeError, match="new run aborted"):
+        asyncio.run(runner.run_task("https://shop.test/", "fresh task",
+                                    llm=object(), session_dir=session_dir,
+                                    resume=False))
+    assert seen["meta"]["pending_task"] == "fresh task"
+    assert seen["meta"]["turns"] == 0
+    assert seen["meta"]["in_progress"] is True
+    assert seen["meta"].get("last_task", "") == ""
+    assert seen["history"] == []
+    assert seen["old_state_exists"] is False  # stale snapshot was cleared
+    after = json.loads((session_dir / "session.json").read_text(encoding="utf-8"))
+    assert after["in_progress"] is True
+    assert after["pending_task"] == "fresh task"
 
 
 def test_run_task_persists_compaction_checkpoint(tmp_path, monkeypatch):
@@ -536,6 +768,27 @@ def test_agent_run_continue_flag_and_status_session(tmp_path, monkeypatch):
     assert sess["turns"] == 2
     assert sess["last_task"] == "second task"
     assert sess["updated_at"] == "2026-12-29T08:00:00Z"
+    assert sess["has_browser_state"] is True
+
+
+def test_status_reports_pending_session_started_at_run_start(tmp_path):
+    d = tmp_path / "agent-session"
+    d.mkdir(parents=True)
+    (d / "session.json").write_text(json.dumps({
+        "turns": 0, "in_progress": True, "pending_task": "login now",
+        "pending_url": "https://shop.test/", "last_task": "", "last_url": "",
+        "updated_at": "2026-12-29T09:00:00Z", "session_id": "sid",
+        "started_at": "2026-12-29T09:00:00Z"}), encoding="utf-8")
+    (d / "history.json").write_text("[]", encoding="utf-8")
+    (d / "browser_state.json").write_text(json.dumps({
+        "cookies": [{"name": "sid", "value": "1", "domain": "shop.test",
+                     "path": "/"}], "origins": {}}), encoding="utf-8")
+    client = TestClient(create_app(tmp_path))
+    sess = client.get("/api/record/status").json()["agent_session"]
+    assert sess["exists"] is True
+    assert sess["in_progress"] is True
+    assert sess["turns"] == 0
+    assert sess["last_task"] == "login now"
     assert sess["has_browser_state"] is True
 
 

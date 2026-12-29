@@ -528,10 +528,13 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
             turns = 0
         return {
             "exists": True,
+            "in_progress": bool(meta.get("in_progress")),
             "turns": turns,
             "updated_at": meta.get("updated_at"),
-            "last_task": str(meta.get("last_task") or "")[:300],
-            "last_url": str(meta.get("last_url") or ""),
+            "last_task": str(meta.get("last_task")
+                             or meta.get("pending_task") or "")[:300],
+            "last_url": str(meta.get("last_url")
+                            or meta.get("pending_url") or ""),
             "has_browser_state": has_browser,
         }
 

@@ -11,15 +11,18 @@ error}) to --out. Provider/model/key come from the environment:
   RW_AGENT_SESSION_DIR  saved AI session dir (default: recordings/agent-session)
 Vision stays enabled when the model supports it (browser-use captures
 screenshots for multimodal models); disable with --no-vision.
-Each completed run saves the conversation transcript and a browser state
-snapshot (cookies including session cookies + localStorage) so a later run
-with --continue picks up the same conversation and logged-in session.
+The session is saved from the start of each run: pending metadata + a
+browser state snapshot (cookies including session cookies + localStorage)
+are written immediately and refreshed periodically while the run is in
+progress, and the transcript is committed when it finishes. A run that
+crashes or is interrupted can still be picked up with --continue.
 
 Usage: python -m recordweb.agent.runner --url https://example.com \
          --task "ค้นหาคำว่า X แล้วสรุปผล" --out result.json [--headed] [--continue]
 """
 import argparse
 import asyncio
+import contextlib
 import inspect
 import json
 import os
@@ -281,8 +284,11 @@ def _load_session(session_dir):
     except Exception as exc:
         print(f"session: could not read saved conversation: {exc}", file=sys.stderr)
         return None
-    if not messages:
+    if not isinstance(messages, list):
         return None
+    # An empty transcript is still a valid session when metadata exists:
+    # it means a run started (and its browser state was snapshotted) but
+    # did not finish yet.
     compacted = {"checkpoint": None, "covered": 0, "usage_after": 0}
     cpath = session_dir / "compacted.json"
     if cpath.exists():
@@ -301,6 +307,106 @@ def _load_session(session_dir):
     bstate = _read_json_object(session_dir / "browser_state.json")
     return {"meta": meta, "messages": messages, "compacted": compacted,
             "browser_state": bstate}
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(
+        timespec="seconds").replace("+00:00", "Z")
+
+
+def _has_browser_content(state) -> bool:
+    return bool(isinstance(state, dict)
+                and (state.get("cookies") or state.get("origins")))
+
+
+def _begin_session(session_dir: Path, *, url, task, resumed: bool,
+                   session_id: str | None, loaded: dict | None) -> dict:
+    """Mark a run as started (pending metadata) before the agent runs.
+    The session is already resumable even if the run never finishes:
+    a fresh session gets an empty transcript; a resumed session keeps its
+    saved transcript/browser snapshot and only records what is pending."""
+    session_dir = Path(session_dir)
+    session_dir.mkdir(parents=True, exist_ok=True)
+    now = _now_iso()
+    if resumed and loaded is not None:
+        meta = dict(loaded.get("meta") or {})
+        meta.update({
+            "version": int(meta.get("version") or 1),
+            "session_id": str(meta.get("session_id") or session_id
+                              or uuid.uuid4().hex),
+            "in_progress": True,
+            "pending_task": task,
+            "pending_url": url,
+            "started_at": now,
+            "updated_at": now,
+        })
+    else:
+        sid = session_id or uuid.uuid4().hex
+        meta = {
+            "version": 1,
+            "session_id": sid,
+            "updated_at": now,
+            "started_at": now,
+            "in_progress": True,
+            "pending_task": task,
+            "pending_url": url,
+            "turns": 0,
+            "last_url": "",
+            "last_task": "",
+            "resumed": False,
+            "messages": 0,
+        }
+        # Fresh session: clear every trace of the previous session first.
+        for stale in ("browser_state.json", "compacted.json"):
+            try:
+                (session_dir / stale).unlink()
+            except FileNotFoundError:
+                pass
+        _atomic_write_json(session_dir / "history.json", [])
+        _atomic_write_json(session_dir / "compacted.json",
+                           {"checkpoint": None, "covered": 0,
+                            "usage_after": 0})
+    _atomic_write_json(session_dir / "session.json", meta)  # commit marker last
+    return meta
+
+
+def _snapshot_interval() -> float:
+    raw = (os.environ.get("RW_SESSION_SNAPSHOT_INTERVAL") or "").strip()
+    try:
+        val = float(raw) if raw else 5.0
+    except ValueError:
+        val = 5.0
+    return max(0.01, val)
+
+
+async def _periodic_snapshot(session_dir: Path, browser, interval: float) -> None:
+    """Refresh the browser state snapshot while a long run is in progress."""
+    while True:
+        await asyncio.sleep(interval)
+        if not _browser_ready(browser):
+            continue
+        try:
+            state = await _capture_browser_state(browser)
+        except Exception as exc:
+            print(f"session: periodic snapshot failed: {exc}", file=sys.stderr)
+            continue
+        if not _has_browser_content(state):
+            continue
+        try:
+            _atomic_write_json(Path(session_dir) / "browser_state.json", state)
+        except Exception as exc:
+            print(f"session: periodic snapshot write failed: {exc}",
+                  file=sys.stderr)
+
+
+async def _ensure_browser_started(browser) -> bool:
+    if browser is None:
+        return False
+    if not _browser_ready(browser):
+        start = getattr(browser, "start", None)
+        if callable(start):
+            await _call_maybe_async(start)
+    return _browser_ready(browser)
 
 
 def _save_session(session_dir, agent, *, url, task, resumed, session_id,
@@ -340,13 +446,13 @@ def _save_session(session_dir, agent, *, url, task, resumed, session_id,
     meta = {
         "version": 1,
         "session_id": sid,
-        "updated_at": datetime.now(timezone.utc).isoformat(
-            timespec="seconds").replace("+00:00", "Z"),
+        "updated_at": _now_iso(),
         "turns": turns,
         "last_url": url,
         "last_task": task,
         "resumed": bool(resumed),
         "messages": len(messages),
+        "in_progress": False,
     }
     _atomic_write_bytes(session_dir / "history.json", history_bytes)
     _atomic_write_json(session_dir / "compacted.json", compacted_out)
@@ -576,28 +682,58 @@ async def _run_with_agent(url, task, max_steps, headed, use_vision, llm,
     loaded = _load_session(session_dir) if (session_dir is not None and resume) else None
     agent = _make_agent(task, url, llm, headed=headed, use_vision=use_vision)
     browser = getattr(agent, "browser", None)
-    resumed = False
+    resumed = loaded is not None
     base_history = loaded["messages"] if loaded is not None else None
+    # Record the run as started BEFORE anything can fail/slow down so an
+    # interrupted run still leaves a resumable session on disk.
+    if session_dir is not None:
+        try:
+            _begin_session(session_dir, url=url, task=task, resumed=resumed,
+                           session_id=session_id, loaded=loaded)
+        except Exception as exc:
+            print(f"session: could not mark session pending: {exc}", file=sys.stderr)
     if loaded is not None:
-        _install_conversation(agent, loaded["messages"], loaded["compacted"],
-                              _full_task(url, task))
-        resumed = True
+        if loaded["messages"]:
+            _install_conversation(agent, loaded["messages"], loaded["compacted"],
+                                  _full_task(url, task))
         bstate = loaded.get("browser_state") or {}
         if browser is not None and bstate:
             try:
-                start = getattr(browser, "start", None)
-                if callable(start):
-                    await _call_maybe_async(start)
+                await _ensure_browser_started(browser)
                 info = await _restore_browser_state(browser, bstate)
                 if info and (info.get("cookies") or info.get("origins")):
                     print(f"session: restored browser state {info}", file=sys.stderr)
             except Exception as exc:
                 print(f"session: could not restore browser state: {exc}",
                       file=sys.stderr)
+    elif session_dir is not None and browser is not None:
+        # Fresh session: take an early browser snapshot before the task runs
+        # so cookies/localStorage gained (or already present) are not lost
+        # if the run is interrupted.
+        try:
+            if await _ensure_browser_started(browser):
+                early = await _capture_browser_state(browser)
+                if _has_browser_content(early):
+                    _atomic_write_json(session_dir / "browser_state.json", early)
+        except Exception as exc:
+            print(f"session: could not snapshot browser state early: {exc}",
+                  file=sys.stderr)
+    snap_task = None
+    if session_dir is not None and browser is not None:
+        try:
+            snap_task = asyncio.create_task(
+                _periodic_snapshot(session_dir, browser, _snapshot_interval()))
+        except Exception as exc:
+            print(f"session: could not start periodic snapshot: {exc}",
+                  file=sys.stderr)
     saved = None
     try:
         history = await agent.run(max_steps=max_steps)
     finally:
+        if snap_task is not None:
+            snap_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await snap_task
         if session_dir is not None:
             captured = None
             if _browser_ready(browser):
@@ -613,6 +749,16 @@ async def _run_with_agent(url, task, max_steps, headed, use_vision, llm,
                                       base_history=base_history)
             except Exception as exc:
                 print(f"session: could not save session: {exc}", file=sys.stderr)
+            if not saved and _has_browser_content(captured):
+                # Run did not advance the transcript (interrupted/failed),
+                # but the latest browser snapshot is still worth keeping so
+                # the pending session can be continued with fresh cookies.
+                try:
+                    _atomic_write_json(session_dir / "browser_state.json",
+                                       captured)
+                except Exception as exc:
+                    print(f"session: could not save browser snapshot: {exc}",
+                          file=sys.stderr)
         try:
             close = getattr(agent, "close", None)
             if callable(close):
