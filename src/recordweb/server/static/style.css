@@ -53,6 +53,10 @@ h2{font-size:1rem;margin:0 0 .6rem} h3{font-size:.9rem;margin:0 0 .5rem;color:va
 .row{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}
 .row.small{font-size:.85rem}
 .scan-nums .input{width:5rem;margin-left:.3rem}
+.howto{font-size:.8rem;color:var(--muted);background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:.5rem .65rem;margin:.4rem 0 .6rem;line-height:1.5}
+.howto ol{margin:0;padding-left:1.1rem}
+.howto li{margin:.1rem 0}
+.howto b{color:var(--accent2)}
 .tabs{display:flex;gap:.4rem;align-items:center;flex-wrap:wrap}
 .tab-btn{padding:.4rem .85rem;border-radius:999px;border:1px solid var(--border);background:transparent;color:var(--muted);cursor:pointer;font-size:.86rem;transition:all .15s}
 .tab-btn:hover{color:var(--accent2);border-color:var(--accent)}

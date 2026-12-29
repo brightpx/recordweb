@@ -25,6 +25,13 @@
   <aside class="sidebar">
     <section id="record-panel" class="panel tab-panel" data-tab-panel="record">
       <h2>บันทึก session ใหม่</h2>
+      <div class="howto"><b>วิธีใช้</b>
+        <ol>
+          <li>ใส่ URL เริ่มต้น แล้วเลือกโหมดบันทึก (Playwright / CDP / MITM)</li>
+          <li>ติ๊กโหมดคลิกเมาส์ ถ้าอยากให้ replay เล่นคลิกกลับให้</li>
+          <li>กดเริ่มบันทึก → ทำ flow ในเบราว์เซอร์ → กดหยุด</li>
+        </ol>
+      </div>
       <label class="field-label" for="url">URL เริ่มต้น</label>
       <input id="url" class="input" placeholder="https://เว็บจองบัตร…">
       <label class="field-label" for="record-mode">โหมดบันทึก</label>
@@ -47,6 +54,13 @@
 
     <section id="scan-panel" class="panel tab-panel" data-tab-panel="scan" hidden>
       <h2>สแกนเว็บอัตโนมัติ</h2>
+      <div class="howto"><b>วิธีใช้</b>
+        <ol>
+          <li>ใส่ URL เว็บที่ต้องการสแกน ตั้งหน้าสูงสุดและความลึก (ลึก 1 = หน้าที่ลิงก์จากหน้าแรก)</li>
+          <li>กดเริ่มสแกน — แต่ละหน้าจะแยกเป็นไฟล์ใน Recordings</li>
+          <li>กดหยุดกลางคันได้ หน้าที่เสร็จแล้วไม่หาย</li>
+        </ol>
+      </div>
       <label class="field-label" for="scan-url">URL เริ่มต้น</label>
       <input id="scan-url" class="input" placeholder="https://เว็บที่ต้องการสแกน…">
       <div class="row small scan-nums">
@@ -65,6 +79,13 @@
 
     <section id="agent-panel" class="panel tab-panel" data-tab-panel="agent" hidden>
       <h2>AI Agent (browser-use)</h2>
+      <div class="howto"><b>วิธีใช้</b>
+        <ol>
+          <li>ใส่ URL เริ่มต้น (ไม่บังคับ) แล้วพิมพ์งานที่ให้ agent ทำ</li>
+          <li>กดเริ่มงาน แล้วดูผลและ log ความคืบหน้าในกล่องด้านล่าง</li>
+          <li>ใช้ key จากเซิร์ฟเวอร์ (เช่น OpenCode Go อ่านอัตโนมัติ)</li>
+        </ol>
+      </div>
       <label class="field-label" for="agent-url">URL เริ่มต้น (ไม่บังคับ)</label>
       <input id="agent-url" class="input" placeholder="https://เว็บที่ให้ agent ทำงาน…">
       <label class="field-label" for="agent-task">งานที่ให้ทำ</label>
