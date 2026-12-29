@@ -131,8 +131,14 @@ def test_serve_localhost_strips_recorded_cors_headers(tmp_path):
 
 def test_default_start_url_picks_real_html_document(tmp_path):
     w = BundleWriter(tmp_path / "doc.record", meta={})
-    # A shallow third-party iframe document must not win over real pages
+    # A shallow third-party document (e.g. Chrome's /downloads page) must
+    # not win over the bundle's main-host pages either
     w.append_entry({"id": "0", "seq": 0, "startedDateTime": "t",
+                    "request": {"method": "GET", "url": "https://optimizationguide-pa.googleapis.com/downloads?x=1", "headers": []},
+                    "response": {"status": 200, "headers": [{"name": "Content-Type", "value": "text/html"}],
+                                 "content": {"mimeType": "text/html"}},
+                    "resourceType": ""}, resp_body=b"<!DOCTYPE html><html>downloads</html>")
+    w.append_entry({"id": "00", "seq": 0, "startedDateTime": "t",
                     "request": {"method": "GET", "url": "https://js.stripe.com/inner.html", "headers": []},
                     "response": {"status": 200, "headers": [{"name": "Content-Type", "value": "text/html"}],
                                  "content": {"mimeType": "text/html"}},

@@ -287,8 +287,16 @@ def default_start_url(bundle: Bundle) -> str:
             if "." in last_segment:
                 continue  # files like /inner.html, downloads — not app pages
             depth = len([s for s in urlsplit(url).path.split("/") if s])
-            html_entries.append((depth, e.get("seq", 0), url))
+            html_entries.append((depth, e.get("seq", 0), url, urlsplit(url).hostname or ""))
     if html_entries:
+        # Restrict to the bundle's main host (most entries overall) so a
+        # shallow third-party page (e.g. Chrome's /downloads) can't win.
+        from collections import Counter
+        host_counts = Counter(urlsplit((e.get("request") or {}).get("url", "")).hostname
+                              for e in bundle.entries())
+        best_host = max({h for *_x, h in html_entries},
+                        key=lambda h: (host_counts.get(h, 0), -min(s for _d, s, _u, hh in html_entries if hh == h)))
+        html_entries = [x for x in html_entries if x[3] == best_host]
         html_entries.sort()
         return html_entries[0][2]
     for e in bundle.entries():
