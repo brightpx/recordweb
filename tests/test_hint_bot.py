@@ -66,6 +66,18 @@ def test_hint_bot_bundle_flow_skips_locked_box(tmp_path):
     assert "error" not in result
 
 
+def test_hint_bot_extracts_session_cookie_from_cookies_json(tmp_path):
+    from pop_mart_hint_bot import extract_session_cookie
+    from recordweb.bundle.reader import read_bundle
+    root = _bundle(tmp_path)
+    (root / "cookies.json").write_text(json.dumps(
+        [{"name": "better-auth.session_token", "value": "tok123",
+          "domain": ".popmart.com", "path": "/", "expires": -1,
+          "httpOnly": True, "secure": True, "sameSite": "Lax"}]))
+    bundle = read_bundle(root)
+    assert extract_session_cookie(bundle) == "better-auth.session_token=tok123"
+
+
 def test_hint_bot_no_tip_stops_at_status(tmp_path):
     transport = BundleTransport(_bundle(tmp_path))
     result = run_hint_flow(transport, spu_id=SPU, use_tip=False)

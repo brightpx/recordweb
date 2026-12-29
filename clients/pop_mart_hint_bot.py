@@ -64,7 +64,17 @@ class BundleTransport:
 
 
 def extract_session_cookie(bundle) -> str | None:
-    """Last session_token Set-Cookie captured in the bundle, if any."""
+    """Session cookie from the bundle: cookies.json captured at record
+    time (all modes) first, else the last session_token Set-Cookie
+    seen in recorded traffic."""
+    try:
+        captured = bundle.cookies() or []
+    except Exception:
+        captured = []
+    for wanted in ("session_token", "session"):
+        for c in captured:
+            if wanted in (c.get("name") or "").lower() and c.get("value"):
+                return f"{c['name']}={c['value']}"
     cookie = None
     for e in bundle.entries():
         for h in (e.get("response") or {}).get("headers") or []:

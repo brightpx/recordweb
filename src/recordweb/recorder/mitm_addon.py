@@ -18,6 +18,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
 from recordweb.bundle.writer import BundleWriter, existing_max_seq
+from recordweb.recorder.cookies import harvest_from_entries, write_cookies
 
 
 def _headers(headers) -> list[dict]:
@@ -114,6 +115,7 @@ class BundleAddon:
         self._beacon_port = 18765
         self._beacon_server = None
         self._click_seq = 0
+        self._jar: dict[tuple, dict] = {}  # (name, domain, path) -> cookie dict
         _clicks = Path(bundle_dir) / "clicks.jsonl"
         if _clicks.exists():
             for _line in _clicks.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -128,6 +130,24 @@ class BundleAddon:
             except Exception:
                 pass
             self._start_beacon_server()
+
+    def _harvest_entry(self, entry):
+        """Fold this flow's cookies (request Cookie + response Set-Cookie)
+        into the jar and write cookies.json through on any change, so a
+        crash still leaves the latest session cookies in the bundle."""
+        changed = False
+        for c in harvest_from_entries([entry]):
+            k = (c.get("name", ""), c.get("domain", ""), c.get("path", "/"))
+            if self._jar.get(k) != c:
+                self._jar[k] = c
+                changed = True
+        if changed:
+            try:
+                write_cookies(self.writer.root, sorted(
+                    self._jar.values(),
+                    key=lambda c: (c.get("domain", ""), c.get("name", ""), c.get("path", ""))))
+            except Exception:
+                pass
 
     def _record_click(self, payload):
         if not isinstance(payload, dict):
@@ -237,6 +257,10 @@ class BundleAddon:
         try:
             entry, req_body, resp_body = flow_to_entry(flow, self._next())
             self.writer.append_entry(entry, req_body=req_body, resp_body=resp_body)
+            try:
+                self._harvest_entry(entry)
+            except Exception:
+                pass
             # Click Mode: inject collector into the live response (the
             # stored entry above keeps the original body). Best-effort only.
             if self.click_mode and resp_body:
@@ -280,6 +304,13 @@ class BundleAddon:
             pass
 
     def done(self):
+        if getattr(self, "_jar", None):
+            try:
+                write_cookies(self.writer.root, sorted(
+                    self._jar.values(),
+                    key=lambda c: (c.get("domain", ""), c.get("name", ""), c.get("path", ""))))
+            except Exception:
+                pass
         if self._beacon_server is not None:
             try:
                 self._beacon_server.shutdown()

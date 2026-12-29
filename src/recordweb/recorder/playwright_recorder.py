@@ -447,6 +447,29 @@ class RecorderSession:
     def request_stop(self):
         (self.root / "STOP").write_text("stop", encoding="utf-8")
 
+    def _capture_cookies(self):
+        """Persist session cookies to cookies.json (all modes: Playwright
+        own browser and CDP-attached Chrome alike). Browser-context
+        cookies (storage-state, includes cookies set before recording
+        started) win; traffic-harvested cookies fill the gaps."""
+        from recordweb.recorder.cookies import harvest_from_entries, merge_cookies, write_cookies
+        stored = []
+        state_path = self.root / "storage-state.json"
+        if state_path.exists():
+            try:
+                stored = json.loads(state_path.read_text(encoding="utf-8")).get("cookies") or []
+            except Exception:
+                stored = []
+        harvested = []
+        try:
+            from recordweb.bundle.reader import read_bundle
+            harvested = harvest_from_entries(read_bundle(self.root).entries())
+        except Exception:
+            harvested = []
+        merged = merge_cookies(stored, harvested)
+        if merged:
+            write_cookies(self.root, merged)
+
     def stop(self):
         if self.stopped:
             return
@@ -467,6 +490,10 @@ class RecorderSession:
             pass
         try:
             self.context.storage_state(path=str(self.root / "storage-state.json"))
+        except Exception:
+            pass
+        try:
+            self._capture_cookies()
         except Exception:
             pass
         if self._tracing_started:

@@ -55,6 +55,20 @@ class Bundle:
                 continue
         return out
 
+    def cookies(self) -> list[dict]:
+        """Session cookies captured at record time: cookies.json (all
+        modes) preferred, else Playwright storage-state.json cookies."""
+        for name, getter in (
+                ("cookies.json", lambda d: d if isinstance(d, list) else []),
+                ("storage-state.json", lambda d: d.get("cookies") or [])):
+            p = self.root / name
+            if p.exists():
+                try:
+                    return getter(json.loads(p.read_text(encoding="utf-8", errors="replace"))) or []
+                except Exception:
+                    continue
+        return []
+
 
 def read_bundle(root) -> Bundle:
     return Bundle(Path(root))
