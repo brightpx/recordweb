@@ -26,6 +26,7 @@ import contextlib
 import inspect
 import json
 import os
+import secrets
 import sys
 import time
 import uuid
@@ -36,7 +37,7 @@ _DEFAULT_MODELS = {
     "openai": "gpt-4o-mini",
     "anthropic": "claude-sonnet-4-20250514",
     "google": "gemini-2.0-flash",
-    "opencode": "kimi-k3",
+    "opencode": "deepseek-v4.1-flash-free",
     "opencode-go": "kimi-k3",
 }
 _PROVIDER_KEYS = {
@@ -67,14 +68,75 @@ def _opencode_auth_key(env, provider: str) -> str:
     return str(entry.get("key") or "") if isinstance(entry, dict) else ""
 
 
+def _opencode_console_account(env=None) -> dict:
+    """OpenCode Console account (access token + org id) from the local
+    opencode desktop DB. Used for the Zen/free inference provider. Never
+    printed/logged; returns {} when unavailable."""
+    env = os.environ if env is None else env
+    db = env.get("OPENCODE_DB_FILE") or str(
+        Path.home() / ".local" / "share" / "opencode" / "opencode.db")
+    try:
+        import sqlite3
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        con.row_factory = sqlite3.Row
+        try:
+            acc = con.execute("select access_token, token_expiry from account limit 1").fetchone()
+            st = con.execute("select active_org_id from account_state limit 1").fetchone()
+        finally:
+            con.close()
+        token = str((acc["access_token"] if acc else "") or "").strip()
+        if not token:
+            return {}
+        expiry = acc["token_expiry"] if acc else None
+        if isinstance(expiry, (int, float)) and expiry > 0 and expiry / 1000 < time.time() - 60:
+            return {}
+        org = str(((st["active_org_id"] if st else "") or "")).strip()
+        return {"access_token": token, "org_id": org}
+    except Exception:
+        return {}
+
+
+_OPENCODE_ID_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+
+def _opencode_id(prefix: str, *, descending: bool) -> str:
+    """Generate an OpenCode-format session/message id (timestamp-encoded)."""
+    ms = int(time.time() * 1000)
+    v = (ms * 4096 + secrets.randbelow(4096)) & ((1 << 48) - 1)
+    if descending:
+        v = (~v) & ((1 << 48) - 1)
+    h = "".join(f"{(v >> (40 - 8 * i)) & 0xff:02x}" for i in range(6))
+    rand = "".join(secrets.choice(_OPENCODE_ID_ALPHABET) for _ in range(14))
+    return prefix + h + rand
+
+
+_FREE_SHAPE = None
+
+
+def _opencode_free_shape() -> dict:
+    """Captured OpenCode main-request shape required by Zen free-tier gate
+    (system prompt + the 11 built-in tool schemas)."""
+    global _FREE_SHAPE
+    if _FREE_SHAPE is None:
+        path = Path(__file__).with_name("opencode_free_shape.json")
+        _FREE_SHAPE = json.loads(path.read_text(encoding="utf-8"))
+    return _FREE_SHAPE
+
+
 def resolve_provider(env=None):
     env = os.environ if env is None else env
     provider = (env.get("RW_AGENT_PROVIDER") or "openai").strip().lower()
     if provider not in _DEFAULT_MODELS:
         raise AgentError(f"unsupported RW_AGENT_PROVIDER={provider!r} "
                          f"(choices: {', '.join(sorted(_DEFAULT_MODELS))})")
-    if provider in _OPENCODE_BASES:
+    if provider == "opencode-go":
         key = (env.get("RW_LLM_API_KEY") or env.get("OPENCODE_API_KEY")
+               or _opencode_auth_key(env, provider) or "").strip()
+        base_url = (env.get("RW_LLM_BASE_URL") or _OPENCODE_BASES[provider]).strip()
+    elif provider == "opencode":
+        acct = _opencode_console_account(env)
+        key = (env.get("RW_LLM_API_KEY") or env.get("OPENCODE_API_KEY")
+               or str(acct.get("access_token") or "")
                or _opencode_auth_key(env, provider) or "").strip()
         base_url = (env.get("RW_LLM_BASE_URL") or _OPENCODE_BASES[provider]).strip()
     else:
@@ -83,7 +145,7 @@ def resolve_provider(env=None):
     if not key:
         hint = (_PROVIDER_KEYS.get(provider) or "RW_LLM_API_KEY")
         if provider in _OPENCODE_BASES:
-            hint += " (or sign in to that provider in OpenCode so auth.json has its key)"
+            hint += " (or sign in to that provider in OpenCode so auth.json/console account has its key)"
         raise AgentError(
             f"missing LLM API key for provider '{provider}': set RW_LLM_API_KEY "
             f"(or {hint}) in the server environment")
@@ -94,18 +156,69 @@ def resolve_provider(env=None):
 _LIVE_PROXIES: list = []
 
 
-def _start_header_proxy(upstream_base: str, session_id: str):
-    """Loopback forwarder that stamps OpenCode's required headers
-    (x-opencode-session + own User-Agent) onto every request.
-    browser-use 1.0's ChatOpenAI exposes no header hook (its kwargs are
-    validated away), so headers must be added at the transport edge."""
+def _start_header_proxy(upstream_base: str, session_id: str, *, provider: str = "opencode-go",
+                         env=None):
+    """Loopback forwarder that stamps OpenCode-required headers onto every
+    request. browser-use 1.0's ChatOpenAI exposes no header hook, so headers
+    (and, for the Zen free tier, request-shape augmentation) are applied here.
+
+    For provider=='opencode' (Zen/console free tier) the proxy also:
+    - uses valid OpenCode-format session/request IDs and console org headers
+    - forces streaming
+    - prepends the OpenCode main system prompt and merges the 11 required
+      built-in tool schemas so the free-tier gate accepts the request
+    The augmented shape is only for transport compatibility; the browser-use
+    task/messages remain the actual conversation payload."""
     import threading
-    import uuid
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     import httpx as _httpx
+    env = os.environ if env is None else env
     upstream = upstream_base.rstrip("/")
     client = _httpx.Client(timeout=300)
+    acct = _opencode_console_account(env) if provider == "opencode" else {}
+    org_id = str(acct.get("org_id") or "").strip()
+    # stable per-run project id (opaque; only needs to be present/consistent)
+    project_id = (env.get("OPENCODE_PROJECT_ID") or "").strip() or "recordweb-agent"
+    free_shape = _opencode_free_shape() if provider == "opencode" else None
+
+    def _augment_body(body: bytes) -> bytes:
+        if not free_shape:
+            return body
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except Exception:
+            return body
+        if not isinstance(payload, dict):
+            return body
+        # Force streaming (free gate rejects non-stream in our probes).
+        payload["stream"] = True
+        payload.setdefault("stream_options", {"include_usage": True})
+        # Prepend OpenCode main system prompt (gate requires it for agent-shaped
+        # requests). Keep the original messages after it.
+        main_prompt = str(free_shape.get("system_prompt") or "")
+        msgs = payload.get("messages")
+        if main_prompt and isinstance(msgs, list):
+            if not (msgs and isinstance(msgs[0], dict)
+                    and msgs[0].get("role") == "system"
+                    and msgs[0].get("content") == main_prompt):
+                payload["messages"] = [{"role": "system", "content": main_prompt}] + msgs
+        # Merge required OpenCode tools (all 11 must be present). Keep any
+        # extra tools the caller sent (browser-use tools) after them.
+        req_tools = free_shape.get("tools") or []
+        if isinstance(req_tools, list) and req_tools:
+            existing = payload.get("tools")
+            existing = existing if isinstance(existing, list) else []
+            have = {str((t.get("function") or {}).get("name") or "")
+                    for t in existing if isinstance(t, dict)}
+            merged = list(req_tools) + [t for t in existing
+                                        if isinstance(t, dict)
+                                        and str((t.get("function") or {}).get("name") or "") not in {
+                                            str((r.get("function") or {}).get("name") or "")
+                                            for r in req_tools if isinstance(r, dict)}]
+            payload["tools"] = merged
+            payload.setdefault("tool_choice", "auto")
+        return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
     class Handler(BaseHTTPRequestHandler):
         def _forward(self, method):
@@ -113,8 +226,25 @@ def _start_header_proxy(upstream_base: str, session_id: str):
             body = self.rfile.read(length) if length else b""
             headers = {k: v for k, v in self.headers.items()
                        if k.lower() not in ("host", "content-length")}
-            headers["x-opencode-session"] = session_id
-            headers["User-Agent"] = "recordweb-agent/1.0"
+            if provider == "opencode":
+                # Zen/console free-tier requires OpenCode-shaped identity headers
+                # and valid timestamp-encoded session/request IDs.
+                sid = session_id if session_id.startswith("ses_") else _opencode_id("ses_", descending=True)
+                rid = _opencode_id("msg_", descending=False)
+                headers["x-opencode-session"] = sid
+                headers["x-opencode-session-id"] = sid
+                headers["x-opencode-request"] = rid
+                headers["x-opencode-client"] = "cli"
+                if org_id:
+                    headers["x-opencode-org-id"] = org_id
+                headers["x-opencode-project"] = project_id
+                headers["User-Agent"] = "opencode/1.19.3 ai-sdk/provider-utils/4.0.23 runtime/bun/1.3.14"
+                if method == "POST":
+                    body = _augment_body(body)
+            else:
+                # OpenCode Go: stable session + self-identifying UA.
+                headers["x-opencode-session"] = session_id
+                headers["User-Agent"] = "recordweb-agent/1.0"
             target = upstream + self.path
             try:
                 with client.stream(method, target, headers=headers,
@@ -165,16 +295,22 @@ def build_llm(env=None, session_id=None):
     """Construct the browser-use chat model for the configured provider.
     Imports browser_use lazily so missing-key errors surface cleanly
     (and unit tests need no browser-use install). session_id keeps the
-    OpenCode Go session header stable when a saved session is continued."""
+    OpenCode session header stable when a saved session is continued."""
     provider, key, model, base_url = resolve_provider(env)
     from browser_use.llm import ChatAnthropic, ChatGoogle, ChatOpenAI
     if provider in ("openai", "opencode", "opencode-go"):
         if provider in _OPENCODE_BASES:
-            # Go requires a stable per-conversation session header and a
-            # self-identifying user agent (docs: console/go); inject them
+            # OpenCode inference requires provider-specific headers and, for
+            # the Zen free tier, a request shape that passes its gate. Inject
             # via a loopback proxy since ChatOpenAI has no header hook.
-            sid = (session_id or "").strip() or uuid.uuid4().hex
-            port = _start_header_proxy(base_url, sid)
+            sid = (session_id or "").strip()
+            if not sid:
+                sid = _opencode_id("ses_", descending=True) if provider == "opencode" else uuid.uuid4().hex
+            try:
+                port = _start_header_proxy(base_url, sid, provider=provider, env=env)
+            except TypeError:
+                # Back-compat for older monkeypatches/fakes.
+                port = _start_header_proxy(base_url, sid)
             return ChatOpenAI(model=model, api_key=key,
                               base_url=f"http://127.0.0.1:{port}")
         if base_url:

@@ -33,6 +33,7 @@
             <option value="all">ทั้งหมด</option>
             <option value="record">บันทึกเอง</option>
             <option value="scan">จากสแกน</option>
+            <option value="agent">AI Agent</option>
           </select>
           <button id="refresh" class="btn ghost" title="โหลดรายรายการใหม่">⟳</button>
           <label class="btn ghost import-btn" for="import-file">นำเข้า .zip</label>
@@ -160,13 +161,14 @@
         </div>
       </div>
       <div class="panel-head" style="margin-top:.9rem">
-        <h3>Preset โมเดล OpenCode Go</h3>
+        <h3>Preset โมเดล OpenCode (Go / Zen)</h3>
         <span class="muted small" id="settings-models-source"></span>
       </div>
       <div id="model-presets" class="model-grid"></div>
       <p class="hint" id="settings-hint"></p>
     </section>
 
+    <div id="record-center" data-tab-panel="record scan">
     <div id="empty-state" class="empty panel">
       <div class="empty-icon">◉</div>
       <h2>ยังไม่มี session ที่เลือก</h2>
@@ -247,6 +249,7 @@
           </table>
         </div>
       </section>
+    </div>
     </div>
   </section>
 </main>

@@ -47,8 +47,12 @@ function activateTab(name) {
   document.querySelectorAll(".tab-btn").forEach(b =>
     b.classList.toggle("active", b.dataset.tab === name));
   document.querySelectorAll("[data-tab-panel]").forEach(p => {
-    p.hidden = p.dataset.tabPanel !== name;
+    p.hidden = !(p.dataset.tabPanel || "").split(/\s+/).includes(name);
   });
+  // Center empty-state belongs to the record tab only (detail stays visible
+  // in record+scan via #record-center); never show it on agent/settings.
+  const emptyEl = $("#empty-state");
+  if (emptyEl) emptyEl.hidden = !(name === "record" && !current);
   try { localStorage.setItem("rw-active-tab", name); } catch (_) {}
   if (name === "settings") {
     loadSettings();
@@ -104,6 +108,15 @@ function renderSkeletons() {
 }
 
 // ── bundles ──────────────────────────────────────────────────────────
+function sessionOrigin(b) {
+  return (b && b.origin) || (String(b.id || "").startsWith("scan-") ? "scan" : "record");
+}
+function originTab(b) {
+  const o = sessionOrigin(b);
+  return o === "agent" ? "agent" : o === "scan" ? "scan" : "record";
+}
+const ORIGIN_LABELS = { record: "บันทึก", scan: "สแกน", agent: "AI Agent" };
+
 async function loadBundles() {
   const btn = $("#refresh");
   const ul = $("#bundle-list");
@@ -114,8 +127,7 @@ async function loadBundles() {
   try {
     const list = await (await apiFetch("/api/bundles")).json();
     const filterMode = ($("#bundle-filter") || {}).value || "all";
-    const shown = list.filter(b => filterMode === "all" ? true
-      : filterMode === "scan" ? b.id.startsWith("scan-") : !b.id.startsWith("scan-"));
+    const shown = list.filter(b => filterMode === "all" || sessionOrigin(b) === filterMode);
     ul.innerHTML = "";
     if (!shown.length) {
       ul.innerHTML = list.length
@@ -125,11 +137,21 @@ async function loadBundles() {
     }
     shown.forEach((b, idx) => {
       const li = document.createElement("li");
-      li.className = "bundle-item" + (b.id === current ? " active" : "");
+      const origin = sessionOrigin(b);
+      const isBundle = !b.kind || b.kind === "bundle";
+      li.className = "bundle-item"
+        + (isBundle && b.id === current ? " active" : "");
+      li.dataset.sessionId = b.id;
+      li.dataset.origin = origin;
       li.style.animationDelay = `${idx * 45}ms`;
       const when = b.created_at ? new Date(b.created_at).toLocaleString("th-TH") : "";
       li.innerHTML = `<div class="bid"></div><div class="burl"></div><div class="bmeta"></div>`;
-      li.querySelector(".bid").textContent = b.id;
+      const bidEl = li.querySelector(".bid");
+      bidEl.textContent = b.kind === "agent-session" ? "🤖 AI Agent session" : b.id;
+      const badge = document.createElement("span");
+      badge.className = "bundle-origin origin-" + origin;
+      badge.textContent = ORIGIN_LABELS[origin] || origin;
+      bidEl.append(badge);
       const burlEl = li.querySelector(".burl");
       if (b.start_url) {
         burlEl.textContent = b.start_url;
@@ -137,8 +159,28 @@ async function loadBundles() {
       } else {
         burlEl.hidden = true;
       }
-      li.querySelector(".bmeta").textContent = `${when} · ${b.stats.entries ?? "?"} entries`;
-      li.onclick = () => openBundle(b.id);
+      let metaText;
+      if (b.kind === "agent-session") {
+        const turns = (b.stats && (b.stats.turns ?? b.stats.entries)) ?? 0;
+        metaText = [when, `${turns} งานที่จบ`,
+          b.in_progress ? "⏸ ค้าง/กำลังทำ" : "เซสชัน AI ที่บันทึกไว้",
+          b.has_browser_state ? "คุกกี้/localStorage บันทึกไว้" : ""].filter(Boolean).join(" · ");
+      } else if (b.kind === "agent-run") {
+        const steps = (b.stats && (b.stats.steps ?? b.stats.entries)) ?? 0;
+        metaText = [when, `${steps} ขั้น`,
+          b.successful ? "สำเร็จ" : "ไม่สำเร็จ/หยุด",
+          b.model || ""].filter(Boolean).join(" · ");
+      } else {
+        metaText = `${when} · ${b.stats.entries ?? "?"} entries`;
+      }
+      li.querySelector(".bmeta").textContent = metaText;
+      li.onclick = () => {
+        activateTab(originTab(b));
+        document.querySelectorAll(".bundle-item").forEach(el =>
+          el.classList.toggle("active", el === li));
+        if (isBundle) openBundle(b.id);
+      };
+      if (isBundle) {
       // Per-card delete (two-step inline confirm on the button itself).
       const delBtn = document.createElement("button");
       delBtn.className = "btn ghost delete-btn"; delBtn.textContent = "🗑";
@@ -163,7 +205,8 @@ async function loadBundles() {
           toast(`ลบ ${b.id} แล้ว`);
           if (current === b.id) {
             current = null; selectedSeq = null; templateSeqs = null;
-            $("#detail").hidden = true; $("#empty-state").hidden = false;
+            $("#detail").hidden = true;
+            $("#empty-state").hidden = !document.querySelector('.tab-btn.active[data-tab="record"]');
             if (replayInfo && replayInfo.bundle === b.id) replayInfo = null;
             if (browserReplayInfo && browserReplayInfo.bundle === b.id) browserReplayInfo = null;
           }
@@ -181,6 +224,7 @@ async function loadBundles() {
       renBtn.onclick = (ev) => { ev.stopPropagation(); startInlineRename(li, b, renBtn, delBtn); };
       li.append(renBtn);
       li.append(delBtn);
+      }
       ul.append(li);
     });
   } finally { setBusy(btn, false); }
@@ -197,11 +241,13 @@ function startInlineRename(li, b, renBtn, delBtn) {
   okBtn.className = "btn ghost rename-ok"; okBtn.textContent = "✓"; okBtn.title = "บันทึกชื่อใหม่";
   const cancelBtn = document.createElement("button");
   cancelBtn.className = "btn ghost rename-cancel"; cancelBtn.textContent = "✕"; cancelBtn.title = "ยกเลิก";
+  const badgeEl = bidEl.querySelector(".bundle-origin");
   bidEl.textContent = "";
   bidEl.append(input, okBtn, cancelBtn);
   renBtn.disabled = true; delBtn.disabled = true;
   const restore = () => {
     bidEl.textContent = original;
+    if (badgeEl) bidEl.append(badgeEl);
     renBtn.disabled = false; delBtn.disabled = false;
   };
   cancelBtn.onclick = (ev) => { ev.stopPropagation(); restore(); };
@@ -241,7 +287,7 @@ async function openBundle(id) {
   $("#detail").hidden = false;
   $("#detail-title").textContent = id;
   document.querySelectorAll(".bundle-item").forEach(el =>
-    el.classList.toggle("active", el.querySelector(".bid")?.textContent === id));
+    el.classList.toggle("active", el.dataset.sessionId === id));
   renderSkeletons();
   // Fetch detail/catalog/entries in parallel instead of waiting in sequence
   const [detail, catalog, entries] = await Promise.all([
@@ -622,7 +668,7 @@ function renderModelCards() {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.dataset.model = m.id;
-    const inuse = d.provider === "opencode-go" && m.id === d.effective_model;
+    const inuse = (d.provider === "opencode-go" || d.provider === "opencode") && m.id === d.effective_model;
     const saved = d.selected_model === m.id;
     btn.className = "model-card" + (inuse ? " inuse" : "") + (settingsSaving ? " saving" : "");
     btn.title = "คลิกเพื่อใช้โมเดลนี้กับ AI Agent";
@@ -655,8 +701,12 @@ function renderSettings() {
     srcEl.className = "badge " + (d.effective_source === "settings" ? "good" : d.effective_source === "env" ? "rec" : "");
   }
   const notes = [];
-  if (d.provider !== "opencode-go") {
-    notes.push(`เซิร์ฟเวอร์ตอนนี้ใช้ provider "${d.provider}" — preset นี้จะยังไม่มีผลจนรันด้วย RW_AGENT_PROVIDER=opencode-go`);
+  if (!(d.provider === "opencode-go" || d.provider === "opencode")) {
+    notes.push(`เซิร์ฟเวอร์ตอนนี้ใช้ provider "${d.provider}" — preset นี้จะมีผลเมื่อรันด้วย RW_AGENT_PROVIDER=opencode-go หรือ opencode`);
+  } else if (d.effective_source === "env") {
+    notes.push("ตอนนี้กำลังใช้โมเดลจาก RW_LLM_MODEL ของเซิร์ฟเวอร์ — เลือก preset ด้านล่างเพื่อ override");
+  } else if (d.provider === "opencode") {
+    notes.push("โหมด OpenCode Zen (ฟรี): ใช้บัญชี OpenCode ที่ login ไว้ในเครื่องนี้ และมีโควตาฟรีจำกัด");
   }
   if (noteEl) noteEl.textContent = notes.join(" · ");
   if (resetEl) resetEl.disabled = !d.selected_model || settingsSaving;
@@ -844,6 +894,7 @@ async function pollStatus() {
         if (rel) rel.hidden = true;
         lastAgentResultSig = "";
       }
+      if (agentWasRunning && !s.agent_running) loadBundles(); // refresh agent entries in sidebar
       agentWasRunning = !!s.agent_running;
     }
     if (s.running) {

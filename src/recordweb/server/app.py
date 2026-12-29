@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 import zipfile
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -20,6 +20,7 @@ from pydantic import BaseModel
 
 from recordweb.agent.presets import (
     OPENCODE_GO_PRESETS,
+    OPENCODE_ZEN_PRESETS,
     fetch_opencode_go_models as _fetch_opencode_go_models,
 )
 from recordweb.analyzer.catalog import build_catalog
@@ -118,14 +119,14 @@ def _current_provider(env=None) -> str:
 
 
 def _effective_agent_model(recordings: Path, env=None) -> tuple[str, str]:
-    """(model, source) for the next agent run. A model saved in the
-    Settings tab only applies to the opencode-go provider; it overrides
+    """(model, source) for the next agent run. A model saved in the Settings
+    tab applies to OpenCode providers (opencode / opencode-go) and overrides
     RW_LLM_MODEL there because the tab is the user-facing control."""
     from recordweb.agent.runner import _DEFAULT_MODELS
     env = os.environ if env is None else env
     provider = _current_provider(env)
     saved = str(_load_settings(recordings).get("opencode_go_model") or "").strip()
-    if provider == "opencode-go" and saved:
+    if provider in ("opencode-go", "opencode") and saved:
         return saved, "settings"
     env_model = (env.get("RW_LLM_MODEL") or "").strip()
     if env_model:
@@ -386,13 +387,60 @@ def create_app(recordings_dir) -> FastAPI:
 
     @app.get("/api/bundles")
     def list_bundles():
+        """Unified sidebar list: recorded bundles (origin record/scan) plus
+        AI-agent entries (origin agent). Agent entries are metadata-only —
+        run task/result text is never included in this list payload."""
         out = []
         for d in sorted(recordings.iterdir(), key=lambda p: p.name):
             if d.is_dir() and d.name.endswith(".record"):
                 b = read_bundle(d)
-                out.append({"id": d.name, "created_at": b.manifest.get("created_at"),
+                out.append({"id": d.name, "kind": "bundle",
+                            "origin": "scan" if d.name.startswith("scan-") else "record",
+                            "created_at": b.manifest.get("created_at"),
                             "start_url": bundle_start_url(b),
                             "stats": b.manifest.get("stats", {})})
+        # Saved AI session (single persistent conversation) as one entry.
+        try:
+            sess = _agent_session_info()
+        except Exception:
+            sess = {"exists": False}
+        if sess.get("exists"):
+            out.append({
+                "id": "agent-session", "kind": "agent-session", "origin": "agent",
+                "created_at": sess.get("updated_at"),
+                "start_url": sess.get("last_url") or "",
+                "stats": {"entries": sess.get("turns") or 0,
+                          "turns": sess.get("turns") or 0},
+                "in_progress": bool(sess.get("in_progress")),
+                "has_browser_state": bool(sess.get("has_browser_state")),
+            })
+        # Past AI agent runs (newest first), metadata only.
+        runs_dir = recordings / "agent-runs"
+        if runs_dir.is_dir():
+            run_files = sorted(
+                (p for p in runs_dir.glob("run-*.json") if p.is_file()),
+                key=lambda p: p.stat().st_mtime, reverse=True)
+            for p in run_files:
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                try:
+                    steps = int(data.get("steps") or 0)
+                except Exception:
+                    steps = 0
+                out.append({
+                    "id": p.stem, "kind": "agent-run", "origin": "agent",
+                    "created_at": datetime.fromtimestamp(
+                        p.stat().st_mtime, tz=timezone.utc).isoformat(),
+                    "start_url": str(data.get("url") or ""),
+                    "stats": {"entries": steps, "steps": steps},
+                    "successful": bool(data.get("successful")),
+                    "error": str(data.get("error") or "")[:200],
+                    "model": str(data.get("model") or ""),
+                })
         return out
 
     @app.get("/api/bundles/{bundle_id}")
@@ -637,14 +685,19 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         saved = str(_load_settings(recordings).get("opencode_go_model") or "").strip()
         effective, source = _effective_agent_model(recordings)
         cache = state.get("go_models_cache")
-        presets = cache["models"] if cache else OPENCODE_GO_PRESETS
+        if provider == "opencode":
+            presets = OPENCODE_ZEN_PRESETS
+            models_source = "preset"
+        else:
+            presets = cache["models"] if cache else OPENCODE_GO_PRESETS
+            models_source = cache["source"] if cache else "preset"
         return {
             "provider": provider,
             "selected_model": saved,
             "effective_model": effective,
             "effective_source": source,
             "presets": presets,
-            "models_source": cache["source"] if cache else "preset",
+            "models_source": models_source,
         }
 
     @app.get("/api/settings")
@@ -667,6 +720,9 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
 
     @app.get("/api/settings/models")
     def settings_models(refresh: bool = Query(default=False)):
+        if _current_provider() == "opencode":
+            return {"models": OPENCODE_ZEN_PRESETS, "source": "preset",
+                    "cached": False, "error": None}
         cache = state.get("go_models_cache")
         now = time.time()
         if cache and not refresh and now - cache["ts"] < _GO_MODELS_TTL:
@@ -707,7 +763,7 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         max_steps = min(max(int(body.max_steps or 50), 1), 200)
         provider = _current_provider()
         saved = str(_load_settings(recordings).get("opencode_go_model") or "").strip()
-        model = saved if (provider == "opencode-go" and saved) else None
+        model = saved if (provider in ("opencode-go", "opencode") and saved) else None
         resume = session_mode == "continue"
         proc = _spawn_agent(recordings, run_id, url, task, max_steps, body.headed,
                             model, resume=resume)

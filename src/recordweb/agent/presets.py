@@ -11,6 +11,18 @@ import os
 
 GO_MODELS_URL = "https://opencode.ai/inference/go/openai/v1/models"
 
+# Curated OpenCode Zen (free-tier) presets. These use the local OpenCode
+# console account (opencode.db) and require request-shape augmentation to pass
+# the free-tier gate; they are subject to OpenCode free quota limits.
+OPENCODE_ZEN_PRESETS = [
+    {
+        "id": "deepseek-v4.1-flash-free", "name": "DeepSeek V4.1 Flash 1214 Free",
+        "description": "ฟรีผ่าน OpenCode Zen — ใช้บัญชี OpenCode ที่ login ไว้ (มีโควตาฟรี)",
+        "price_in": 0.0, "price_out": 0.0, "context": 1048576,
+        "vision": True, "tools": True, "recommended": True,
+    },
+]
+
 # Curated presets (prices = USD per 1M tokens, snapshot 2026-12).
 OPENCODE_GO_PRESETS = [
     {

@@ -29,6 +29,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 "recordweb.recorder" = ["*.js", "vendor/*.js", "vendor/*.txt"]
 "recordweb.server" = ["static/*.html", "static/*.js", "static/*.css"]
+"recordweb.agent" = ["opencode_free_shape.json"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src", "tests"]
