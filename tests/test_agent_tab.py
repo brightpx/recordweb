@@ -206,6 +206,18 @@ def test_header_proxy_forwards_session_and_ua():
         upstream.shutdown()
 
 
+def test_ensure_utf8_stdio_reconfigures_streams():
+    calls = []
+
+    class FakeStream:
+        def reconfigure(self, encoding=None, errors=None):
+            calls.append((encoding, errors))
+
+    from recordweb.agent.runner import _ensure_utf8_stdio
+    _ensure_utf8_stdio(streams=[FakeStream(), FakeStream()])
+    assert calls == [("utf-8", "replace"), ("utf-8", "replace")]
+
+
 def test_build_llm_missing_key_raises(monkeypatch):
     from recordweb.agent.runner import AgentError, build_llm
     for k in ("RW_LLM_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY"):

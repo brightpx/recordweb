@@ -243,7 +243,18 @@ async def _run_with_agent(url, task, max_steps, headed, use_vision, llm) -> dict
     return result
 
 
+def _ensure_utf8_stdio(streams=None):
+    """Windows consoles often default to cp874; result JSON may contain
+    characters like £ that crash print(). Force UTF-8 with replacement."""
+    for stream in (streams if streams is not None else (sys.stdout, sys.stderr)):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def main(argv=None) -> int:
+    _ensure_utf8_stdio()
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--url", default="")
     ap.add_argument("--task", required=True)
