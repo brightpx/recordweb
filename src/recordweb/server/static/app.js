@@ -6,6 +6,7 @@ let browserReplayInfo = null; // {bundle, url} HTML web replay, synced from serv
 let recordingRunning = false; // synced from server status; drives resume/stop button
 let scanWasRunning = false; // for scan-finished transition (reload bundle list)
 let agentWasRunning = false, lastAgentLog = "", lastAgentResultSig = "";
+let agentSessionInfo = { exists: false }; // saved AI session metadata from status
 let settingsData = null, settingsModels = null, settingsModelsLoaded = false, settingsSaving = false;
 
 // ── global progress + busy helpers ───────────────────────────────────
@@ -580,7 +581,8 @@ function renderAgentResult(res) {
   const head = res.error
     ? `✗ ไม่สำเร็จ: ${escHtml(String(res.error).slice(0, 160))}`
     : (res.successful ? "✓ สำเร็จ" : "เสร็จสิ้น (agent ตัดสินว่าไม่สำเร็จ)");
-  el.innerHTML = `<div class="agent-result-head">${head}${res.steps ? ` · ${res.steps} ขั้น` : ""}</div>` + html;
+  const sessNote = res.resumed ? " · ต่อจากเซสชันเดิม" : "";
+  el.innerHTML = `<div class="agent-result-head">${head}${res.steps ? ` · ${res.steps} ขั้น` : ""}${sessNote}</div>` + html;
   el.hidden = false;
 }
 
@@ -770,12 +772,38 @@ async function pollStatus() {
     }
     // Sync AI agent panel (browser-use run state + live log tail).
     const agentStartBtn = $("#agent-start"), agentStopBtn = $("#agent-stop"),
+          agentNewBtn = $("#agent-new"), agentSessionEl = $("#agent-session-info"),
           agentStatus = $("#agent-status"), agentLogEl = $("#agent-log");
     if (agentStartBtn && agentStopBtn) {
+      const asess = s.agent_session || { exists: false };
+      agentSessionInfo = asess;
+      if (agentSessionEl) {
+        if (asess.exists) {
+          const when = asess.updated_at
+            ? new Date(asess.updated_at).toLocaleString("th-TH", { dateStyle: "short", timeStyle: "short" })
+            : "";
+          agentSessionEl.textContent =
+            `💾 บันทึกเซสชันไว้แล้ว: ${asess.turns || 1} งาน` +
+            (when ? ` · อัปเดต ${when}` : "") +
+            (asess.has_browser_state ? " · คุกกี้/localStorage บันทึกไว้" : "") +
+            (asess.last_task ? ` · ล่าสุด: ${String(asess.last_task).slice(0, 80)}` : "");
+          agentSessionEl.classList.add("saved");
+        } else {
+          agentSessionEl.textContent = "💾 ยังไม่มีเซสชันที่บันทึกไว้ — งานแรกจะเริ่มเซสชันใหม่";
+          agentSessionEl.classList.remove("saved");
+        }
+      }
       const agentBusy = agentStartBtn.classList.contains("busy") || agentStopBtn.classList.contains("busy");
       if (!agentBusy) {
         agentStartBtn.disabled = !!s.agent_running;
         agentStopBtn.disabled = !s.agent_running;
+        agentStartBtn.textContent = asess.exists ? "▶ ทำต่อในเซสชันล่าสุด" : "▶ เริ่มงาน";
+        agentStartBtn.title = asess.exists
+          ? "ทำงานต่อจากบทสนทนาและ session เว็บที่บันทึกไว้"
+          : "เริ่มงานในเซสชันใหม่";
+      }
+      if (agentNewBtn && !agentNewBtn.classList.contains("busy")) {
+        agentNewBtn.disabled = !asess.exists || !!s.agent_running;
       }
       if (agentStatus) {
         if (s.agent_running) {
@@ -920,10 +948,9 @@ $("#scan-stop").onclick = async () => {
     toast("หยุดสแกนแล้ว");
   } finally { setBusy(btn, false); pollStatus(); loadBundles(); }
 };
-$("#agent-start").onclick = async () => {
+async function startAgent(btn, sessionMode) {
   const task = $("#agent-task").value.trim();
   if (!task) { toast("พิมพ์งานที่ให้ agent ทำก่อน"); return; }
-  const btn = $("#agent-start");
   setBusy(btn, true, "กำลังเริ่ม…");
   try {
     const r = await apiFetch("/api/agent/run", {
@@ -932,13 +959,20 @@ $("#agent-start").onclick = async () => {
         url: $("#agent-url").value.trim(), task,
         max_steps: parseInt($("#agent-max-steps").value || "50", 10),
         headed: $("#agent-headed").checked,
+        session: sessionMode,
       }),
     });
     const d = await r.json().catch(() => ({}));
     if (!r.ok) { toast("เริ่ม agent ไม่สำเร็จ: " + JSON.stringify(d)); return; }
-    toast("Agent กำลังทำงาน — ดูความคืบหน้าในกล่องด้านล่าง");
+    toast(sessionMode === "continue"
+      ? "Agent กำลังทำงานต่อในเซสชันล่าสุด — ดูความคืบหน้าด้านล่าง"
+      : "Agent กำลังเริ่มเซสชันใหม่ — ดูความคืบหน้าด้านล่าง");
   } finally { setBusy(btn, false); pollStatus(); }
-};
+}
+$("#agent-start").onclick = () => startAgent(
+  $("#agent-start"),
+  (agentSessionInfo && agentSessionInfo.exists) ? "continue" : "new");
+$("#agent-new").onclick = () => startAgent($("#agent-new"), "new");
 $("#agent-stop").onclick = async () => {
   const btn = $("#agent-stop");
   setBusy(btn, true, "กำลังหยุด…");

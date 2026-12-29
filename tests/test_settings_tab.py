@@ -117,7 +117,8 @@ def test_settings_models_live_and_preset_fallback(tmp_path, monkeypatch):
 def test_agent_run_passes_saved_model_only_for_opencode_go(tmp_path, monkeypatch):
     seen = {}
 
-    def fake_spawn(recordings_dir, run_id, url, task, max_steps, headed, model=None):
+    def fake_spawn(recordings_dir, run_id, url, task, max_steps, headed,
+                   model=None, resume=False):
         seen["model"] = model
         return _FakeProc()
 
@@ -169,7 +170,8 @@ def test_runner_model_flag_overrides_env(tmp_path, monkeypatch):
     from recordweb.agent import runner
     seen = {}
 
-    async def fake_run_task(url, task, max_steps=50, headed=True, use_vision=True):
+    async def fake_run_task(url, task, max_steps=50, headed=True, use_vision=True,
+                            **kwargs):
         seen["model"] = os.environ.get("RW_LLM_MODEL")
         return {"url": url, "task": task, "successful": True,
                 "final_result": "ok", "steps": 1, "error": None}

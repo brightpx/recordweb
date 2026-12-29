@@ -60,6 +60,7 @@ class AgentStart(BaseModel):
     task: str = ""
     max_steps: int = 50
     headed: bool = True
+    session: str = "new"  # new | continue (saved AI session)
 
 
 class SettingsUpdate(BaseModel):
@@ -91,12 +92,16 @@ def _settings_path(recordings: Path) -> Path:
     return recordings / "settings.json"
 
 
-def _load_settings(recordings: Path) -> dict:
+def _read_json_file(path: Path) -> dict:
     try:
-        data = json.loads(_settings_path(recordings).read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+
+
+def _load_settings(recordings: Path) -> dict:
+    return _read_json_file(_settings_path(recordings))
 
 
 def _save_settings(recordings: Path, data: dict) -> None:
@@ -186,16 +191,20 @@ def _spawn_scan(recordings_dir: Path, prefix: str, url: str,
 
 
 def _spawn_agent(recordings_dir: Path, run_id: str, url: str, task: str,
-                 max_steps: int, headed: bool = True, model: str | None = None):
+                 max_steps: int, headed: bool = True, model: str | None = None,
+                 resume: bool = False):
     """Run one browser-use agent task as a subprocess (runner CLI)."""
     runs_dir = recordings_dir / "agent-runs"
     runs_dir.mkdir(parents=True, exist_ok=True)
     out_path = runs_dir / f"{run_id}.json"
     cmd = [sys.executable, "-m", "recordweb.agent.runner", "--url", url,
            "--task", task, "--out", str(out_path),
-           "--max-steps", str(max_steps)]
+           "--max-steps", str(max_steps),
+           "--session-dir", str(recordings_dir / "agent-session")]
     if model:
         cmd += ["--model", model]
+    if resume:
+        cmd.append("--continue")
     if not headed:
         cmd.append("--headless")
     log = open(runs_dir / f"{run_id}.log", "ab")
@@ -496,6 +505,36 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         except Exception:
             return None
 
+    def _agent_session_info() -> dict:
+        """Saved AI session metadata for the UI (conversation + browser state)."""
+        d = recordings / "agent-session"
+        meta = _read_json_file(d / "session.json")
+        hist = d / "history.json"
+        exists = bool(meta) and hist.exists() and hist.stat().st_size > 0
+        if not exists:
+            return {"exists": False}
+        bstate = d / "browser_state.json"
+        has_browser = False
+        if bstate.exists() and bstate.stat().st_size > 0:
+            try:
+                st = json.loads(bstate.read_text(encoding="utf-8"))
+                has_browser = bool(isinstance(st, dict)
+                                   and (st.get("cookies") or st.get("origins")))
+            except Exception:
+                has_browser = False
+        try:
+            turns = int(meta.get("turns") or 0)
+        except Exception:
+            turns = 0
+        return {
+            "exists": True,
+            "turns": turns,
+            "updated_at": meta.get("updated_at"),
+            "last_task": str(meta.get("last_task") or "")[:300],
+            "last_url": str(meta.get("last_url") or ""),
+            "has_browser_state": has_browser,
+        }
+
     def _scan_pages_done() -> int:
         mp = state.get("scan_manifest")
         if not mp:
@@ -653,6 +692,9 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
             parsed = urlsplit(url)
             if parsed.scheme not in ("http", "https") or not parsed.hostname:
                 raise HTTPException(400, "url must be http(s)")
+        session_mode = (body.session or "new").strip().lower()
+        if session_mode not in ("new", "continue"):
+            raise HTTPException(400, "session must be 'new' or 'continue'")
         rec = state.get("recorder")
         if (rec is not None and rec.poll() is None) or _scan_proc() is not None \
                 or _agent_proc() is not None:
@@ -663,7 +705,9 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         provider = _current_provider()
         saved = str(_load_settings(recordings).get("opencode_go_model") or "").strip()
         model = saved if (provider == "opencode-go" and saved) else None
-        proc = _spawn_agent(recordings, run_id, url, task, max_steps, body.headed, model)
+        resume = session_mode == "continue"
+        proc = _spawn_agent(recordings, run_id, url, task, max_steps, body.headed,
+                            model, resume=resume)
         runs_dir = recordings / "agent-runs"
         state["agent_proc"] = proc
         state["agent_id"] = run_id
@@ -672,7 +716,8 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         state["agent_out"] = str(runs_dir / f"{run_id}.json")
         state["agent_log"] = str(runs_dir / f"{run_id}.log")
         return {"id": run_id, "pid": getattr(proc, "pid", None), "url": url,
-                "model": _effective_agent_model(recordings)[0]}
+                "model": _effective_agent_model(recordings)[0],
+                "session": session_mode}
 
     @app.post("/api/agent/stop")
     def agent_stop():
@@ -751,6 +796,7 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
                 "agent_model": _effective_agent_model(recordings)[0],
                 "agent_log_tail": _agent_log_tail(),
                 "agent_result": _agent_result(),
+                "agent_session": _agent_session_info(),
                 "replay_port": replay["port"] if replay_running else None,
                 "replay_bundle": state.get("replay_bundle") if replay_running else None,
                 "browser_replay_running": browser_running,

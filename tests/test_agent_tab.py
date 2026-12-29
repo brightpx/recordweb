@@ -30,8 +30,10 @@ class FakeProc:
 def test_agent_run_status_stop_with_spawn_seam(tmp_path, monkeypatch):
     seen = {}
 
-    def fake_spawn_agent(recordings_dir, run_id, url, task, max_steps, headed, model=None):
+    def fake_spawn_agent(recordings_dir, run_id, url, task, max_steps, headed,
+                         model=None, resume=False):
         seen["call"] = (run_id, url, task, max_steps, headed, model)
+        seen["resume"] = resume
         runs = recordings_dir / "agent-runs"
         runs.mkdir(parents=True, exist_ok=True)
         (runs / f"{run_id}.log").write_text("agent step 1: goto\n", encoding="utf-8")
@@ -45,6 +47,7 @@ def test_agent_run_status_stop_with_spawn_seam(tmp_path, monkeypatch):
     assert r.status_code == 200, r.text
     run_id = r.json()["id"]
     assert seen["call"] == (run_id, "https://shop.example/", "find the cheapest book", 7, False, None)
+    assert seen["resume"] is False
     st = client.get("/api/record/status").json()
     assert st["agent_running"] is True
     assert st["agent_id"] == run_id
@@ -90,6 +93,8 @@ def test_make_agent_uses_local_chromium_browser(monkeypatch):
     assert captured["browser_kwargs"]["headless"] is True
     # agent runs in its OWN persistent AI session profile, not a sidebar bundle's
     assert captured["browser_kwargs"]["user_data_dir"].replace("\\", "/").endswith("recordings/agent-profile")
+    # keep_alive lets the runner snapshot browser state before stopping it
+    assert captured["browser_kwargs"]["keep_alive"] is True
     assert "https://shop.example/" in captured["agent_kwargs"]["task"]
 
 

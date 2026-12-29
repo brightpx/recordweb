@@ -8,17 +8,25 @@ error}) to --out. Provider/model/key come from the environment:
                      for the opencode/opencode-go providers)
   RW_LLM_MODEL       model id (per-provider defaults below)
   RW_LLM_BASE_URL    OpenAI-compatible base URL (openai-family providers)
+  RW_AGENT_SESSION_DIR  saved AI session dir (default: recordings/agent-session)
 Vision stays enabled when the model supports it (browser-use captures
 screenshots for multimodal models); disable with --no-vision.
+Each completed run saves the conversation transcript and a browser state
+snapshot (cookies including session cookies + localStorage) so a later run
+with --continue picks up the same conversation and logged-in session.
 
 Usage: python -m recordweb.agent.runner --url https://example.com \
-         --task "ค้นหาคำว่า X แล้วสรุปผล" --out result.json [--headed]
+         --task "ค้นหาคำว่า X แล้วสรุปผล" --out result.json [--headed] [--continue]
 """
 import argparse
 import asyncio
+import inspect
 import json
 import os
 import sys
+import time
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 _DEFAULT_MODELS = {
@@ -150,11 +158,11 @@ def _stop_header_proxies():
     _LIVE_PROXIES.clear()
 
 
-def build_llm(env=None):
+def build_llm(env=None, session_id=None):
     """Construct the browser-use chat model for the configured provider.
     Imports browser_use lazily so missing-key errors surface cleanly
-    (and unit tests need no browser-use install)."""
-    import uuid
+    (and unit tests need no browser-use install). session_id keeps the
+    OpenCode Go session header stable when a saved session is continued."""
     provider, key, model, base_url = resolve_provider(env)
     from browser_use.llm import ChatAnthropic, ChatGoogle, ChatOpenAI
     if provider in ("openai", "opencode", "opencode-go"):
@@ -162,7 +170,8 @@ def build_llm(env=None):
             # Go requires a stable per-conversation session header and a
             # self-identifying user agent (docs: console/go); inject them
             # via a loopback proxy since ChatOpenAI has no header hook.
-            port = _start_header_proxy(base_url, uuid.uuid4().hex)
+            sid = (session_id or "").strip() or uuid.uuid4().hex
+            port = _start_header_proxy(base_url, sid)
             return ChatOpenAI(model=model, api_key=key,
                               base_url=f"http://127.0.0.1:{port}")
         if base_url:
@@ -187,39 +196,442 @@ def agent_profile_dir(env=None):
     return Path(__file__).resolve().parents[3] / "recordings" / "agent-profile"
 
 
-def _make_agent(task, url, llm, headed=True, use_vision=True):
+def agent_session_dir(env=None):
+    """Where the AI agent's saved session lives (conversation history,
+    compaction checkpoint, and browser cookies/localStorage snapshot).
+    Override with RW_AGENT_SESSION_DIR; otherwise sits next to the
+    agent browser profile (default: recordings/agent-session)."""
+    env = os.environ if env is None else env
+    override = (env.get("RW_AGENT_SESSION_DIR") or "").strip()
+    if override:
+        return Path(override)
+    profile_override = (env.get("RW_AGENT_PROFILE") or "").strip()
+    if profile_override:
+        return Path(profile_override).parent / "agent-session"
+    return Path(__file__).resolve().parents[3] / "recordings" / "agent-session"
+
+
+def _full_task(url, task):
+    return f"First go to {url}. Then: {task}" if url else task
+
+
+def _make_agent(task, url, llm, headed=True, use_vision=True, keep_alive=True):
     from browser_use import Agent, Browser
-    full_task = f"First go to {url}. Then: {task}" if url else task
+    full_task = _full_task(url, task)
     # browser-use 1.0: bare Browser() is a CLOUD browser and rejects
     # headless=; local Playwright chromium must be requested explicitly.
     # user_data_dir gives the agent its own persistent session/profile.
+    # keep_alive lets the runner snapshot session cookies + localStorage
+    # after each run before it stops the browser itself.
     profile = agent_profile_dir()
     profile.mkdir(parents=True, exist_ok=True)
     browser_kw = {"browser": Browser("chromium", headless=not headed,
-                                     user_data_dir=str(profile))}
+                                     user_data_dir=str(profile),
+                                     keep_alive=keep_alive)}
     try:
         return Agent(task=full_task, llm=llm, use_vision=use_vision, **browser_kw)
     except TypeError:
         return Agent(task=full_task, llm=llm, **browser_kw)
 
 
+# ── saved-session storage (conversation + browser state) ──────────────
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(data)
+    tmp.replace(path)
+
+
+def _atomic_write_json(path: Path, obj) -> None:
+    _atomic_write_bytes(path, json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8"))
+
+
+def _read_json_object(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _install_conversation(agent, messages, compacted: dict, full_task: str) -> None:
+    """Make the next agent.run() continue the saved transcript."""
+    agent._history = messages
+    agent._compacted = compacted
+    add = getattr(agent, "add_new_task", None)
+    if callable(add):
+        add(full_task)
+    else:
+        agent.task = full_task
+        agent._continue = True
+
+
+def _load_session(session_dir):
+    """Load saved conversation + browser state, or None when absent/corrupt."""
+    if session_dir is None:
+        return None
+    session_dir = Path(session_dir)
+    meta = _read_json_object(session_dir / "session.json")
+    hist_path = session_dir / "history.json"
+    if not meta or not hist_path.exists():
+        return None
+    try:
+        from pydantic_ai.messages import ModelMessagesTypeAdapter
+        messages = ModelMessagesTypeAdapter.validate_json(hist_path.read_bytes())
+    except Exception as exc:
+        print(f"session: could not read saved conversation: {exc}", file=sys.stderr)
+        return None
+    if not messages:
+        return None
+    compacted = {"checkpoint": None, "covered": 0, "usage_after": 0}
+    cpath = session_dir / "compacted.json"
+    if cpath.exists():
+        try:
+            raw = json.loads(cpath.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                cp = raw.get("checkpoint")
+                if cp is not None:
+                    cp_msgs = ModelMessagesTypeAdapter.validate_json(
+                        json.dumps([cp]).encode("utf-8"))
+                    compacted["checkpoint"] = cp_msgs[0] if cp_msgs else None
+                compacted["covered"] = int(raw.get("covered") or 0)
+                compacted["usage_after"] = int(raw.get("usage_after") or 0)
+        except Exception as exc:
+            print(f"session: could not read saved compaction: {exc}", file=sys.stderr)
+    bstate = _read_json_object(session_dir / "browser_state.json")
+    return {"meta": meta, "messages": messages, "compacted": compacted,
+            "browser_state": bstate}
+
+
+def _save_session(session_dir, agent, *, url, task, resumed, session_id,
+                  browser_state, base_history=None) -> dict | None:
+    """Persist conversation + browser state after a run (atomically).
+    Returns the session metadata, or None when the agent produced no
+    transcript (a failed preflight must not clobber the previous session)
+    or a resumed run did not advance past the restored transcript."""
+    if session_dir is None:
+        return None
+    session_dir = Path(session_dir)
+    messages = getattr(agent, "_history", None)
+    if not messages:
+        return None
+    if base_history is not None and (messages is base_history
+                                     or len(messages) <= len(base_history)):
+        return None
+    from pydantic_ai.messages import ModelMessagesTypeAdapter
+    history_bytes = ModelMessagesTypeAdapter.dump_json(messages)
+    raw_compacted = getattr(agent, "_compacted", None) or {}
+    if not isinstance(raw_compacted, dict):
+        raw_compacted = {}
+    cp = raw_compacted.get("checkpoint")
+    cp_json = None
+    if cp is not None:
+        dumped = json.loads(ModelMessagesTypeAdapter.dump_json([cp]).decode("utf-8"))
+        cp_json = dumped[0] if dumped else None
+    compacted_out = {
+        "checkpoint": cp_json,
+        "covered": int(raw_compacted.get("covered") or 0),
+        "usage_after": int(raw_compacted.get("usage_after") or 0),
+    }
+    prior_meta = _read_json_object(session_dir / "session.json") if resumed else {}
+    turns = (int(prior_meta.get("turns") or 0) + 1) if resumed else 1
+    sid = ((str(prior_meta.get("session_id") or "") if resumed else "")
+           or (session_id or "") or uuid.uuid4().hex)
+    meta = {
+        "version": 1,
+        "session_id": sid,
+        "updated_at": datetime.now(timezone.utc).isoformat(
+            timespec="seconds").replace("+00:00", "Z"),
+        "turns": turns,
+        "last_url": url,
+        "last_task": task,
+        "resumed": bool(resumed),
+        "messages": len(messages),
+    }
+    _atomic_write_bytes(session_dir / "history.json", history_bytes)
+    _atomic_write_json(session_dir / "compacted.json", compacted_out)
+    # On a resumed run, keep the old browser snapshot if capture failed;
+    # on a fresh session never leave the previous session's snapshot behind.
+    if browser_state is not None or not resumed:
+        _atomic_write_json(session_dir / "browser_state.json",
+                           browser_state or {"cookies": [], "origins": {}})
+    _atomic_write_json(session_dir / "session.json", meta)  # commit marker last
+    return meta
+
+
+# ── browser state snapshot (session cookies + localStorage) via CDP ───
+_COOKIE_KEYS = ("name", "value", "domain", "path", "secure", "httpOnly",
+                "sameSite", "expires", "priority", "partitionKey")
+
+
+def _cookie_params(cookies) -> list[dict]:
+    """CDP Storage.getCookies -> Storage.setCookies parameters.
+    Session cookies (expires -1) omit expires so restore keeps them
+    session-scoped instead of dropping/expiring them."""
+    out = []
+    for c in cookies or []:
+        if not isinstance(c, dict) or not c.get("name") or "domain" not in c:
+            continue
+        p = {k: c[k] for k in _COOKIE_KEYS if k in c}
+        if c.get("session") or not p.get("expires") or p.get("expires", 0) <= 0:
+            p.pop("expires", None)
+        out.append(p)
+    return out
+
+
+def _cdp_browser(browser, method, session_id=None, **params):
+    """One CDP call through browser-use's daemon connection."""
+    from browser_use.browser.browser import _daemon_cdp
+    return _daemon_cdp(browser.name, method, session_id, **params)
+
+
+async def _cdp_async(browser, method, session_id=None, **params):
+    return await asyncio.to_thread(_cdp_browser, browser, method, session_id, **params)
+
+
+def _origin_of(url: str) -> str:
+    try:
+        from urllib.parse import urlsplit
+        p = urlsplit(url)
+        if p.scheme in ("http", "https") and p.netloc:
+            return f"{p.scheme}://{p.netloc}"
+    except Exception:
+        pass
+    return ""
+
+
+async def _capture_browser_state(browser) -> dict:
+    state = {"cookies": [], "origins": {}}
+    try:
+        raw = await _cdp_async(browser, "Storage.getCookies")
+        state["cookies"] = _cookie_params(raw.get("cookies") or [])
+    except Exception as exc:
+        print(f"session: cookie snapshot failed: {exc}", file=sys.stderr)
+    try:
+        targets = await _cdp_async(browser, "Target.getTargets")
+        for t in targets.get("targetInfos") or []:
+            if t.get("type") != "page":
+                continue
+            url = str(t.get("url") or "")
+            if not url.startswith(("http://", "https://")):
+                continue
+            origin = _origin_of(url)
+            if not origin or origin in state["origins"]:
+                continue
+            sid = None
+            try:
+                att = await _cdp_async(browser, "Target.attachToTarget",
+                                       targetId=t["targetId"], flatten=True)
+                sid = att.get("sessionId")
+                if not sid:
+                    continue
+                ev = await _cdp_async(
+                    browser, "Runtime.evaluate", session_id=sid,
+                    expression="JSON.stringify(Object.assign({}, localStorage))",
+                    returnByValue=True)
+                val = (ev.get("result") or {}).get("value")
+                if val:
+                    items = json.loads(val)
+                    if isinstance(items, dict) and items:
+                        state["origins"][origin] = {str(k): str(v)
+                                                    for k, v in items.items()}
+            except Exception as exc:
+                print(f"session: localStorage snapshot failed for {url}: {exc}",
+                      file=sys.stderr)
+            finally:
+                if sid:
+                    try:
+                        await _cdp_async(browser, "Target.detachFromTarget",
+                                         sessionId=sid)
+                    except Exception:
+                        pass
+    except Exception as exc:
+        print(f"session: tab scan failed: {exc}", file=sys.stderr)
+    return state
+
+
+_ORIGIN_SET_SCRIPT = (
+    "(() => { try {"
+    " if (location.origin !== %s) return 'wait';"
+    " const items = %s;"
+    " for (const [k, v] of Object.entries(items)) localStorage.setItem(k, v);"
+    " return 'ok';"
+    " } catch (e) { return 'wait'; } })()"
+)
+
+
+async def _restore_browser_state(browser, state) -> dict:
+    """Restore cookies (session cookies included) + localStorage into a
+    freshly started browser, before the agent's next run."""
+    summary = {"cookies": 0, "origins": 0}
+    if not isinstance(state, dict):
+        return summary
+    cookies = _cookie_params(state.get("cookies") or [])
+    if cookies:
+        try:
+            await _cdp_async(browser, "Storage.setCookies", cookies=cookies)
+            summary["cookies"] = len(cookies)
+        except Exception as exc:
+            print(f"session: cookie restore failed ({exc}); retrying one by one",
+                  file=sys.stderr)
+            for c in cookies:
+                try:
+                    await _cdp_async(browser, "Storage.setCookies", cookies=[c])
+                    summary["cookies"] += 1
+                except Exception as exc2:
+                    print(f"session: skipped cookie {c.get('name')}@{c.get('domain')}: "
+                          f"{exc2}", file=sys.stderr)
+    origins = state.get("origins")
+    if not isinstance(origins, dict):
+        return summary
+    for origin, items in origins.items():
+        if not isinstance(origin, str) or not origin.startswith(("http://", "https://")):
+            continue
+        if not isinstance(items, dict) or not items:
+            continue
+        sid = tid = None
+        try:
+            created = await _cdp_async(browser, "Target.createTarget",
+                                       url=origin + "/")
+            tid = created.get("targetId")
+            if not tid:
+                raise RuntimeError("no targetId")
+            att = await _cdp_async(browser, "Target.attachToTarget",
+                                   targetId=tid, flatten=True)
+            sid = att.get("sessionId")
+            if not sid:
+                raise RuntimeError("no sessionId")
+            expr = _ORIGIN_SET_SCRIPT % (
+                json.dumps(origin),
+                json.dumps({str(k): str(v) for k, v in items.items()},
+                           ensure_ascii=False))
+            deadline = time.monotonic() + 3.0
+            ok = False
+            while time.monotonic() < deadline:
+                ev = await _cdp_async(browser, "Runtime.evaluate",
+                                      session_id=sid, expression=expr,
+                                      returnByValue=True)
+                if (ev.get("result") or {}).get("value") == "ok":
+                    ok = True
+                    break
+                await asyncio.sleep(0.1)
+            if ok:
+                summary["origins"] += 1
+            else:
+                print(f"session: could not restore localStorage for {origin}",
+                      file=sys.stderr)
+        except Exception as exc:
+            print(f"session: could not restore localStorage for {origin}: {exc}",
+                  file=sys.stderr)
+        finally:
+            if sid:
+                try:
+                    await _cdp_async(browser, "Target.detachFromTarget",
+                                     sessionId=sid)
+                except Exception:
+                    pass
+            if tid:
+                try:
+                    await _cdp_async(browser, "Target.closeTarget", targetId=tid)
+                except Exception:
+                    pass
+    return summary
+
+
+def _browser_ready(browser) -> bool:
+    return browser is not None and bool(getattr(browser, "name", None))
+
+
+async def _call_maybe_async(fn):
+    res = fn()
+    if inspect.isawaitable(res):
+        await res
+
+
 async def run_task(url: str, task: str, max_steps: int = 50, headed: bool = True,
-                   use_vision: bool = True, llm=None) -> dict:
+                   use_vision: bool = True, llm=None, session_dir=None,
+                   resume: bool = False) -> dict:
     # Local-first: opt out of browser-use anonymized telemetry by default
     # (it would otherwise send visited URLs/final results off-machine).
     os.environ.setdefault("ANONYMIZED_TELEMETRY", "false")
-    llm = llm if llm is not None else build_llm()
+    session_dir = Path(session_dir) if session_dir is not None else None
+    session_id = uuid.uuid4().hex
+    if session_dir is not None and resume:
+        prior = _read_json_object(session_dir / "session.json")
+        if prior.get("session_id"):
+            session_id = str(prior["session_id"])
+    if llm is None:
+        llm = build_llm(session_id=session_id)
     try:
-        return await _run_with_agent(url, task, max_steps, headed, use_vision, llm)
+        return await _run_with_agent(url, task, max_steps, headed, use_vision, llm,
+                                     session_dir=session_dir, resume=resume,
+                                     session_id=session_id)
     finally:
         _stop_header_proxies()
 
 
-async def _run_with_agent(url, task, max_steps, headed, use_vision, llm) -> dict:
+async def _run_with_agent(url, task, max_steps, headed, use_vision, llm,
+                          session_dir=None, resume=False, session_id=None) -> dict:
+    session_dir = Path(session_dir) if session_dir is not None else None
+    loaded = _load_session(session_dir) if (session_dir is not None and resume) else None
     agent = _make_agent(task, url, llm, headed=headed, use_vision=use_vision)
-    history = await agent.run(max_steps=max_steps)
+    browser = getattr(agent, "browser", None)
+    resumed = False
+    base_history = loaded["messages"] if loaded is not None else None
+    if loaded is not None:
+        _install_conversation(agent, loaded["messages"], loaded["compacted"],
+                              _full_task(url, task))
+        resumed = True
+        bstate = loaded.get("browser_state") or {}
+        if browser is not None and bstate:
+            try:
+                start = getattr(browser, "start", None)
+                if callable(start):
+                    await _call_maybe_async(start)
+                info = await _restore_browser_state(browser, bstate)
+                if info and (info.get("cookies") or info.get("origins")):
+                    print(f"session: restored browser state {info}", file=sys.stderr)
+            except Exception as exc:
+                print(f"session: could not restore browser state: {exc}",
+                      file=sys.stderr)
+    saved = None
+    try:
+        history = await agent.run(max_steps=max_steps)
+    finally:
+        if session_dir is not None:
+            captured = None
+            if _browser_ready(browser):
+                try:
+                    captured = await _capture_browser_state(browser)
+                except Exception as exc:
+                    print(f"session: could not snapshot browser state: {exc}",
+                          file=sys.stderr)
+            try:
+                saved = _save_session(session_dir, agent, url=url, task=task,
+                                      resumed=resumed, session_id=session_id,
+                                      browser_state=captured,
+                                      base_history=base_history)
+            except Exception as exc:
+                print(f"session: could not save session: {exc}", file=sys.stderr)
+        try:
+            close = getattr(agent, "close", None)
+            if callable(close):
+                await _call_maybe_async(close)
+        except Exception as exc:
+            print(f"session: agent close warning: {exc}", file=sys.stderr)
+        finally:
+            if browser is not None:
+                stop = getattr(browser, "stop", None)
+                if callable(stop):
+                    try:
+                        await _call_maybe_async(stop)
+                    except Exception as exc:
+                        print(f"session: browser stop warning: {exc}",
+                              file=sys.stderr)
     result = {"url": url, "task": task, "successful": None,
-              "final_result": None, "steps": 0, "error": None}
+              "final_result": None, "steps": 0, "error": None,
+              "resumed": resumed, "session_saved": bool(saved),
+              "session_turns": int(saved["turns"]) if saved else 0}
     try:
         result["final_result"] = history.final_result()
     except Exception:
@@ -280,17 +692,25 @@ def main(argv=None) -> int:
     ap.add_argument("--headed", action="store_true", default=True)
     ap.add_argument("--headless", action="store_true")
     ap.add_argument("--no-vision", action="store_true")
+    ap.add_argument("--continue", dest="resume", action="store_true",
+                    help="continue the saved AI session (conversation + browser state)")
+    ap.add_argument("--session-dir", default="",
+                    help="saved AI session directory (default: recordings/agent-session)")
     args = ap.parse_args(argv)
     override_model = (args.model or "").strip()
     if override_model:
         os.environ["RW_LLM_MODEL"] = override_model
     out_path = Path(args.out)
+    session_dir = (Path(args.session_dir).expanduser() if args.session_dir
+                   else agent_session_dir())
     result = {"url": args.url, "task": args.task, "successful": False,
-              "final_result": None, "steps": 0, "error": None}
+              "final_result": None, "steps": 0, "error": None,
+              "resumed": bool(args.resume)}
     try:
         result = asyncio.run(run_task(
             args.url, args.task, max_steps=args.max_steps,
-            headed=not args.headless, use_vision=not args.no_vision))
+            headed=not args.headless, use_vision=not args.no_vision,
+            session_dir=session_dir, resume=args.resume))
         code = 0 if result.get("successful") else 1
         if not result.get("model"):
             try:
@@ -315,8 +735,12 @@ def _summarize_result(result: dict) -> str:
     """One-line log summary (full JSON lives in --out, not the log)."""
     text = str(result.get("final_result") or result.get("error") or "")
     text = " ".join(text.split())[:160]
+    session = ""
+    if "session_turns" in result or result.get("resumed"):
+        session = (f" resumed={bool(result.get('resumed'))}"
+                   f" turns={result.get('session_turns', 0)}")
     return (f"RESULT successful={result.get('successful')} "
-            f"steps={result.get('steps')} final={text!r}")
+            f"steps={result.get('steps')}{session} final={text!r}")
 
 
 if __name__ == "__main__":
