@@ -183,6 +183,17 @@
       </div>
       <p class="hint" id="agent-status">ใช้ key ของเซิร์ฟเวอร์ (RW_LLM_API_KEY หรือ provider ของ OpenCode ที่ login ไว้ เช่น opencode-go)</p>
       <p class="hint" id="pipeline-status" hidden></p>
+      <div id="pipeline-steps" class="pipeline-steps" hidden>
+        <div class="pipe-node" data-stage="record"><span class="pipe-dot"></span><span class="pipe-label">บันทึกขณะรัน</span></div>
+        <div class="pipe-link"></div>
+        <div class="pipe-node" data-stage="generate"><span class="pipe-dot"></span><span class="pipe-label">สร้างสคริปต์</span></div>
+        <div class="pipe-link"></div>
+        <div class="pipe-node" data-stage="verify"><span class="pipe-dot"></span><span class="pipe-label">ยืนยันสคริปต์</span></div>
+        <div class="pipe-link"></div>
+        <div class="pipe-node" data-stage="repair"><span class="pipe-dot"></span><span class="pipe-label">ซ่อมอัตโนมัติ</span></div>
+        <div class="pipe-link"></div>
+        <div class="pipe-node" data-stage="ready"><span class="pipe-dot"></span><span class="pipe-label">พร้อมรัน</span></div>
+      </div>
       <div id="agent-chat" class="agent-chat" hidden>
         <div class="agent-result-head">💬 ประวัติการสนทนาในเซสชันนี้ <span class="muted small">(AI จำบริบทเหล่านี้ในงานถัดไป)</span></div>
         <div id="agent-chat-turns"></div>

@@ -1460,6 +1460,7 @@ async function pollStatus() {
       }
       const pipeEl = $("#pipeline-status");
       const pipe = s.pipeline;
+      const pipeActive = !!(pipe && pipe.status && pipe.status !== "idle");
       if (pipeEl) {
         if (pipe && pipe.status && pipe.status !== "idle") {
           pipeEl.hidden = false;
@@ -1475,6 +1476,66 @@ async function pollStatus() {
         } else {
           pipeEl.hidden = true;
           pipeEl.textContent = "";
+        }
+      }
+      const stepsEl = $("#pipeline-steps");
+      if (stepsEl) {
+        stepsEl.hidden = !pipeActive;
+        if (pipeActive) {
+          const stageState = (stage) => {
+            const st = pipe.status;
+            if (stage === "record") return "done";
+            if (stage === "generate") {
+              if (st === "generating") return "active";
+              return st === "failed" ? "failed" : "done";
+            }
+            if (stage === "verify") {
+              if (st === "verifying") return "active";
+              if (st === "repairing") return "failed";
+              if (st === "ready") return pipe.verified ? "done"
+                : ((pipe.repair_attempts || 0) > 0 ? "failed" : "skip");
+              return "";
+            }
+            if (stage === "repair") {
+              if (st === "repairing") return "active";
+              if (st === "ready") return (pipe.repair_attempts || 0) > 0
+                ? (pipe.verified ? "done" : "failed") : "skip";
+              return "";
+            }
+            if (stage === "ready") return st === "ready" ? "done" : "";
+            return "";
+          };
+          const nodeStates = {};
+          stepsEl.querySelectorAll(".pipe-node").forEach((node) => {
+            const cls = stageState(node.dataset.stage);
+            nodeStates[node.dataset.stage] = cls;
+            node.classList.remove("done", "active", "failed", "skip");
+            if (cls) node.classList.add(cls);
+          });
+          stepsEl.querySelectorAll(".pipe-link").forEach((linkEl, i) => {
+            const stages = ["record", "generate", "verify", "repair", "ready"];
+            linkEl.classList.toggle("done",
+              ["done", "active", "failed"].includes(nodeStates[stages[i + 1]] || ""));
+          });
+        }
+      }
+      const pipeBusy = !!(pipe && ["generating", "verifying", "repairing"].includes(pipe.status));
+      for (const [id, tip, extra] of [
+        ["wf-export", "ไปป์ไลน์/เอเจนต์กำลังทำงาน — สคริปต์กำลังถูกสร้างหรือยืนยันอยู่",
+         !!(s.agent_running && !s.agent_waiting_close)],
+        ["wf-collect", "เอเจนต์/ไปป์ไลน์กำลังทำงาน — เก็บหลักฐานหลังจบงานเพื่อไม่ให้หลักฐานสลับรอบ",
+         !!s.agent_running],
+      ]) {
+        const b = document.getElementById(id);
+        if (!b) continue;
+        const shouldDisable = pipeBusy || extra;
+        b.disabled = shouldDisable;
+        if (shouldDisable) {
+          if (!b.dataset.origTitle) b.dataset.origTitle = b.title;
+          b.title = tip;
+        } else if (b.dataset.origTitle) {
+          b.title = b.dataset.origTitle;
+          delete b.dataset.origTitle;
         }
       }
       if (s.agent_running && !waitingClose) loadAgentTranscript();

@@ -207,6 +207,18 @@ def test_run_task_surfaces_history_errors(monkeypatch):
     assert "401" in result["error"]
 
 
+def test_pipeline_steps_ui_present(tmp_path):
+    client = TestClient(create_app(tmp_path))
+    html = client.get("/").text
+    assert 'id="pipeline-steps"' in html
+    for stage in ("record", "generate", "verify", "repair", "ready"):
+        assert f'data-stage="{stage}"' in html
+    js = client.get("/static/app.js").text
+    assert "pipeline-steps" in js
+    assert "กำลังยืนยันสคริปต์อัตโนมัติ" in js
+    assert "กำลังซ่อมสคริปต์อัตโนมัติ" in js
+
+
 def test_resolve_opencode_go_from_auth_file(tmp_path):
     import json as _json
     from recordweb.agent.runner import resolve_provider

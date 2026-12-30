@@ -101,6 +101,22 @@ textarea.input{font-family:inherit;resize:vertical}
 .golden-row{padding:.3rem 0;display:flex;gap:.4rem;align-items:center;flex-wrap:wrap}
 .export-group{display:inline-flex;gap:.35rem;align-items:center;flex-wrap:wrap}
 .schedule-form{margin-top:.5rem}
+.pipeline-steps{display:flex;align-items:flex-start;gap:.2rem;margin:.2rem 0 .5rem;max-width:34rem}
+.pipe-node{display:flex;flex-direction:column;align-items:center;gap:.15rem;min-width:4.2rem;text-align:center}
+.pipe-dot{width:26px;height:26px;border-radius:50%;background:#2b3446;border:2px solid #46536c;display:flex;align-items:center;justify-content:center;color:#fff;font-size:.8rem;line-height:1}
+.pipe-node.done .pipe-dot{background:#1f7a3d;border-color:#2ea84f}
+.pipe-node.done .pipe-dot::before{content:"✓"}
+.pipe-node.active .pipe-dot{background:#2456a6;border-color:#4f8cff;animation:pipePulse 1.2s ease-in-out infinite}
+.pipe-node.failed .pipe-dot{background:#8a2a2a;border-color:#d34d4d}
+.pipe-node.failed .pipe-dot::before{content:"✗"}
+.pipe-node.skip{opacity:.45}
+.pipe-node.skip .pipe-dot{border-style:dashed}
+.pipe-node.skip .pipe-dot::before{content:"–"}
+.pipe-link{flex:1;height:2px;background:#39465e;margin-top:13px;min-width:.6rem}
+.pipe-link.done{background:#2ea84f}
+.pipe-label{font-size:.72rem;color:#9db0cc}
+.pipe-node.active .pipe-label{color:#fff;font-weight:600}
+@keyframes pipePulse{0%,100%{transform:scale(1)}50%{transform:scale(1.18)}}
 .storage-line{margin-top:.6rem}
 .workflow-bar .btn{padding:.3rem .6rem;font-size:.8rem}
 .evidence-grid{display:flex;flex-wrap:wrap;gap:.6rem}
