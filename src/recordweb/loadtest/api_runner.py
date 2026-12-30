@@ -292,8 +292,13 @@ def generate_cases(bundle_root, negatives=True, limit=30):
 
 
 def run_api_checks(bundle_root, mode="regression", users=3, duration_s=10,
-                   base_url=None, timeout_s=15, transport=None, seed=None):
+                   base_url=None, timeout_s=15, transport=None, seed=None,
+                   safe_only=False):
     templates = build_templates(bundle_root)
+    if safe_only and mode == "regression":
+        # Pipeline L1 gate: only idempotent reads are replayed, so an
+        # automatic verification can never create/modify target data.
+        templates = [t for t in templates if t["method"] in ("GET", "HEAD")]
     if not templates:
         raise ValueError("no API entries found in bundle")
     rng = random.Random(seed) if seed is not None else random.Random()
@@ -307,6 +312,8 @@ def run_api_checks(bundle_root, mode="regression", users=3, duration_s=10,
         doc = generate_cases(bundle_root)
         pairs = [(templates[c["template_index"]], c) for c in doc["cases"]
                  if c["template_index"] < len(templates)]
+        if safe_only:
+            pairs = [(t, c) for t, c in pairs if t["method"] in ("GET", "HEAD")]
         report = _run_sequential(pairs, base_url, timeout_s, transport, rng)
         report["mode"] = mode
         return report
