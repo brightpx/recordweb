@@ -155,12 +155,25 @@
         <button id="wf-help" class="btn ghost" type="button" title="ให้ AI สำรวจและทำ flow ใหม่เมื่อ UI เปลี่ยนหรือสคริปต์พัง">4 🧭 ให้ AI ช่วยแก้</button>
       </div>
       <div id="golden-panel" class="agent-chat">
-        <div class="agent-result-head">🏆 คลังสคริปต์ทอง <span class="muted small">(สคริปต์ที่ผ่านการรันยืนยันแล้ว กดรันซ้ำได้ทุกเมื่อ)</span></div>
+        <div class="agent-result-head">🤖 บอทและตารางเวลา</div>
+        <div class="muted small">🏆 คลังสคริปต์ทอง — สคริปต์ที่ผ่านการรันยืนยันแล้ว กดรันซ้ำเองหรือตั้งเวลาให้รันอัตโนมัติ</div>
         <div class="row small">
           <button id="golden-add" class="btn ghost" type="button" title="เก็บสคริปต์ของรอบล่าสุด/รอบที่กำลังดูเข้าคลังทอง">＋ เก็บรอบปัจจุบัน</button>
           <button id="golden-refresh" class="btn ghost" type="button" title="โหลดคลังทองใหม่">⟳</button>
         </div>
         <div id="golden-list" class="muted small">ยังไม่มีสคริปต์ในคลัง</div>
+        <div class="row small schedule-form">
+          <select id="sched-golden" class="input select" title="เลือกสคริปต์ทองที่จะรันตามเวลา"></select>
+          <input id="sched-name" class="input" placeholder="ชื่อตารางเวลา">
+          <select id="sched-interval" class="input select" title="รอบเวลา">
+            <option value="60">ทุกชั่วโมง</option>
+            <option value="1440" selected>รายวัน</option>
+            <option value="10080">รายสัปดาห์</option>
+          </select>
+          <input id="sched-webhook" class="input" placeholder="Webhook URL แจ้งเตือน (ไม่บังคับ)">
+          <label class="check"><input type="checkbox" id="sched-repair" checked> ซ่อมอัตโนมัติเมื่อพัง</label>
+          <button id="sched-create" class="btn ghost" type="button">⏰ สร้างตารางเวลา</button>
+        </div>
         <div id="schedules-list" class="muted small"></div>
       </div>
       <pre id="replay-log" hidden></pre>
@@ -169,6 +182,7 @@
         <div id="evidence-grid" class="evidence-grid"></div>
       </div>
       <p class="hint" id="agent-status">ใช้ key ของเซิร์ฟเวอร์ (RW_LLM_API_KEY หรือ provider ของ OpenCode ที่ login ไว้ เช่น opencode-go)</p>
+      <p class="hint" id="pipeline-status" hidden></p>
       <div id="agent-chat" class="agent-chat" hidden>
         <div class="agent-result-head">💬 ประวัติการสนทนาในเซสชันนี้ <span class="muted small">(AI จำบริบทเหล่านี้ในงานถัดไป)</span></div>
         <div id="agent-chat-turns"></div>

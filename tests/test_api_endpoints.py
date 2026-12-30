@@ -163,3 +163,60 @@ def test_schedule_failure_notifies_webhook(tmp_path, monkeypatch):
     assert sent and sent[-1][0] == "https://hooks.test/abc"
     assert sent[-1][1]["status"] == "failed"
     assert sent[-1][1]["exit_code"] == 3
+
+
+def test_api_test_defaults_align_with_ui_buttons(tmp_path, monkeypatch):
+    _make_bundle(tmp_path)
+    seen = {}
+
+    def fake_run(*a, **k):
+        seen.update(k)
+        return {"summary": {"total": 0, "ok": 0}, "checks": []}
+
+    monkeypatch.setattr(server_app, "run_api_checks", fake_run)
+    client = TestClient(create_app(tmp_path))
+    r = client.post("/api/bundles/api.record/api-test", json={"mode": "load"})
+    assert r.status_code == 200, r.text
+    test_id = r.json()["id"]
+
+    def done(c):
+        d = c.get(f"/api/api-tests/{test_id}").json()
+        return d if not d.get("running") else None
+
+    assert _poll_until(client, done) is not None
+    assert seen["users"] == 5
+    assert seen["duration_s"] == 15
+
+
+def test_ui_groups_schedule_form_and_pipeline_line(tmp_path):
+    client = TestClient(create_app(tmp_path))
+    html = client.get("/").text
+    for element_id in ("pipeline-status", "sched-name", "sched-interval",
+                       "sched-webhook", "sched-repair", "sched-create",
+                       "sched-golden", "schedules-list"):
+        assert f'id="{element_id}"' in html, element_id
+    js = client.get("/static/app.js").text
+    for label in ("ส่งออกไฟล์", "ทดสอบ API", "โหลดแบบเล่นหน้าเว็บ",
+                  "รัน test cases", "เทียบภาพล่าสุด"):
+        assert label in js, label
+
+
+def test_screenshots_list_and_visual_diff_download(tmp_path):
+    from PIL import Image
+
+    root = _make_bundle(tmp_path)
+    shots = root / "screenshots"
+    shots.mkdir(exist_ok=True)
+    Image.new("RGB", (8, 8), (0, 0, 0)).save(shots / "a.png")
+    Image.new("RGB", (8, 8), (255, 255, 255)).save(shots / "b.png")
+    client = TestClient(create_app(tmp_path))
+    r = client.get("/api/bundles/api.record/screenshots")
+    assert r.status_code == 200, r.text
+    items = r.json()["screenshots"]
+    assert len(items) == 2
+    d = client.post("/api/visual-diff", json={"a": items[0], "b": items[1]})
+    assert d.status_code == 200, d.text
+    diff_id = d.json()["diff"].split("/")[-1].rsplit(".", 1)[0]
+    img = client.get(f"/api/visual-diff/{diff_id}")
+    assert img.status_code == 200
+    assert img.content[:4] == b"\x89PNG"

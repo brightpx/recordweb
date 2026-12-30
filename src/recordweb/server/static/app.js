@@ -538,11 +538,17 @@ function renderExports() {
     ["postman", "Postman"], ["openapi", "OpenAPI"], ["wiremock", "WireMock"],
     ["har", "HAR"], ["zip", "Bundle .zip"], ["catalog", "Catalog JSON"],
     ["playwright", "Playwright test"], ["playwright-ts", "Playwright TS"]];
+  const exportGroup = document.createElement("span"); exportGroup.className = "export-group";
+  const g1 = document.createElement("strong"); g1.textContent = "ส่งออกไฟล์:"; exportGroup.append(g1);
   for (const [fmt, label] of formats) {
     const a = document.createElement("a");
     a.className = "btn ghost"; a.href = exportHref(fmt); a.textContent = label; a.download = "";
-    bar.append(a);
+    exportGroup.append(a);
   }
+  bar.append(exportGroup);
+  const apiGroup = document.createElement("span"); apiGroup.className = "export-group";
+  const g2 = document.createElement("strong"); g2.textContent = "ทดสอบ API:"; apiGroup.append(g2);
+  const apiResult = document.createElement("span"); apiResult.className = "note";
   const startApiTest = async (mode, extra, btn) => {
     setBusy(btn, true, "กำลังเริ่ม…");
     try {
@@ -552,7 +558,7 @@ function renderExports() {
       });
       const d = await r.json().catch(() => ({}));
       if (!r.ok || !d.id) { toast("เริ่ม API test ไม่สำเร็จ: " + JSON.stringify(d)); return; }
-      toast("เริ่ม API test แล้ว กำลังรอผล…");
+      apiResult.textContent = "กำลังทดสอบ API…";
       for (let i = 0; i < 60; i++) {
         await new Promise((res) => setTimeout(res, 3000));
         const g = await apiFetch(`/api/api-tests/${d.id}`);
@@ -560,25 +566,36 @@ function renderExports() {
         const doc = await g.json();
         if (!doc.running) {
           const s = doc.report ? doc.report.summary : null;
-          toast(doc.error ? `API test พัง: ${doc.error}`
-            : `API test (${mode}) เสร็จ: ผ่าน ${s.ok}/${s.total} · error ${s.error_rate} · p95 ${s.p95_ms}ms`);
+          apiResult.textContent = doc.error ? `API test พัง: ${doc.error}`
+            : `ผลล่าสุด: ผ่าน ${s.ok}/${s.total} · p95 ${s.p95_ms}ms · error ${s.error_rate}`;
+          toast(`API test (${mode}) เสร็จ: ผ่าน ${s ? s.ok : 0}/${s ? s.total : 0}`);
           if (doc.report) {
             const a = document.createElement("a");
             a.className = "btn ghost"; a.href = `/api/api-tests/${d.id}/junit`;
             a.textContent = "JUnit XML"; a.download = "";
-            bar.append(a);
+            apiGroup.append(a);
           }
           return;
         }
       }
-      toast("API test ยังรันอยู่ — รอสักครู่แล้วดูผลอีกครั้ง");
+      apiResult.textContent = "API test ยังรันอยู่ — รอสักครู่แล้วลองใหม่";
     } finally { setBusy(btn, false); }
   };
   const apiBtns = [
-    ["API regression", () => startApiTest("regression", {}, apiBtns[0])],
-    ["API cases", () => startApiTest("cases", {}, apiBtns[1])],
-    ["โหลด API", () => startApiTest("load", { users: 5, duration_s: 15 }, apiBtns[2])],
-    ["สร้าง test cases", async (btn) => {
+    ["Regression", (btn) => startApiTest("regression", {}, btn)],
+    ["รัน test cases", (btn) => startApiTest("cases", {}, btn)],
+    ["โหลด API", (btn) => startApiTest("load", { users: 5, duration_s: 15 }, btn)],
+    ["โหลดแบบเล่นหน้าเว็บ", async (btn) => {
+      setBusy(btn, true, "กำลังเริ่ม…");
+      try {
+        const r = await apiFetch(`/api/bundles/${current}/loadtest`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ users: 3, iterations: 2, mode: "replay" }),
+        });
+        toast(r.ok ? "เริ่มโหลดแบบเล่นหน้าเว็บแล้ว" : "เริ่มไม่สำเร็จ: " + (await r.text()));
+      } finally { setBusy(btn, false); }
+    }],
+    ["สร้าง/ดูเคส", async (btn) => {
       setBusy(btn, true, "กำลังสร้าง…");
       try {
         const r = await apiFetch(`/api/bundles/${current}/test-cases`, {
@@ -589,14 +606,24 @@ function renderExports() {
         toast(r.ok ? `สร้างเคสแล้ว ${d.cases} เคส (ลบ ${d.negative_cases})` : "สร้างเคสไม่สำเร็จ: " + JSON.stringify(d));
       } finally { setBusy(btn, false); }
     }],
-    ["โหลด browser", async (btn) => {
-      setBusy(btn, true, "กำลังเริ่ม…");
+    ["เทียบภาพล่าสุด", async (btn) => {
+      setBusy(btn, true, "กำลังเทียบ…");
       try {
-        const r = await apiFetch(`/api/bundles/${current}/loadtest`, {
+        const r = await apiFetch(`/api/bundles/${current}/screenshots`);
+        const items = r.ok ? (await r.json()).screenshots : [];
+        if (items.length < 2) { toast("bundle นี้มีภาพหน้าจอน้อยกว่า 2 ภาพ"); return; }
+        const d = await apiFetch("/api/visual-diff", {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ users: 3, iterations: 2, mode: "replay" }),
+          body: JSON.stringify({ a: items[items.length - 2], b: items[items.length - 1] }),
         });
-        toast(r.ok ? "เริ่มโหลดเทสต์ (browser) แล้ว" : "เริ่มไม่สำเร็จ: " + (await r.text()));
+        const data = await d.json().catch(() => ({}));
+        if (!d.ok) { toast("เทียบภาพไม่สำเร็จ: " + JSON.stringify(data)); return; }
+        apiResult.textContent = `ภาพล่าสุดต่างกัน ${Math.round((data.ratio || 0) * 1000) / 10}%`;
+        const diffName = (data.diff || "").split("/").pop().replace(/\.png$/, "");
+        const a = document.createElement("a");
+        a.className = "btn ghost"; a.href = `/api/visual-diff/${diffName}`;
+        a.textContent = "ดูภาพ diff"; a.target = "_blank";
+        apiGroup.append(a);
       } finally { setBusy(btn, false); }
     }],
   ];
@@ -604,8 +631,10 @@ function renderExports() {
     const b = document.createElement("button");
     b.className = "btn ghost"; b.type = "button"; b.textContent = label;
     b.onclick = () => handler(b);
-    bar.append(b);
+    apiGroup.append(b);
   }
+  apiGroup.append(apiResult);
+  bar.append(apiGroup);
   const note = document.createElement("span"); note.className = "note";
   note.textContent = redacted()
     ? "Export ทั้งหมดถูก mask secret ให้แล้ว — แชร์ไฟล์เหล่านี้ได้อย่างปลอดภัย"
@@ -1429,14 +1458,19 @@ async function pollStatus() {
             : `งานล่าสุดเสร็จ: ${String(s.agent_result.final_result || "ไม่มีข้อความสรุป").slice(0, 120)}`;
         }
       }
+      const pipeEl = $("#pipeline-status");
       const pipe = s.pipeline;
-      if (agentStatus && pipe && pipe.status && pipe.status !== "idle") {
-        if (pipe.status === "generating") {
-          agentStatus.textContent = `กำลังสร้างสคริปต์อัตโนมัติจากรอบ ${pipe.run_id || ""} (ครั้งที่ ${pipe.attempts || 1})…`;
-        } else if (pipe.status === "ready") {
-          agentStatus.textContent = `สคริปต์พร้อมรันแล้ว (ขั้น 3)${pipe.ai_script ? ": " + pipe.ai_script : ""}${pipe.recorded ? " + ไฟล์บันทึก " + pipe.recorded : ""}`;
-        } else if (pipe.status === "failed") {
-          agentStatus.textContent = `สร้างสคริปต์อัตโนมัติไม่สำเร็จ${pipe.error ? ": " + String(pipe.error).slice(0, 100) : ""} — กดปุ่มขั้น 2 เพื่อลองใหม่`;
+      if (pipeEl) {
+        if (pipe && pipe.status && pipe.status !== "idle") {
+          pipeEl.hidden = false;
+          pipeEl.textContent = pipe.status === "generating"
+            ? `🤖 กำลังสร้างสคริปต์อัตโนมัติจากรอบ ${pipe.run_id || ""} (ครั้งที่ ${pipe.attempts || 1})…`
+            : pipe.status === "ready"
+              ? `🤖 สคริปต์พร้อมรันแล้ว (ขั้น 3)${pipe.ai_script ? ": " + pipe.ai_script : ""}${pipe.recorded ? " + ไฟล์บันทึก " + pipe.recorded : ""}`
+              : `🤖 สร้างสคริปต์อัตโนมัติไม่สำเร็จ${pipe.error ? ": " + String(pipe.error).slice(0, 100) : ""} — กดปุ่มขั้น 2 เพื่อลองใหม่`;
+        } else {
+          pipeEl.hidden = true;
+          pipeEl.textContent = "";
         }
       }
       if (s.agent_running && !waitingClose) loadAgentTranscript();
@@ -1760,6 +1794,17 @@ async function loadGolden() {
     if (!r.ok) return;
     const items = await r.json();
     list.textContent = "";
+    const schedSel = $("#sched-golden");
+    if (schedSel) {
+      const prevSel = schedSel.value;
+      schedSel.textContent = "";
+      for (const g of items) {
+        const o = document.createElement("option");
+        o.value = g.name; o.textContent = g.name;
+        schedSel.appendChild(o);
+      }
+      if (prevSel) schedSel.value = prevSel;
+    }
     if (!items.length) {
       list.textContent = "ยังไม่มีสคริปต์ในคลัง — กด “＋ เก็บรอบปัจจุบัน” หลังรันสำเร็จ";
       return;
@@ -1875,6 +1920,28 @@ if (goldenAddBtn) goldenAddBtn.onclick = async () => {
 };
 const goldenRefreshBtn = $("#golden-refresh");
 if (goldenRefreshBtn) goldenRefreshBtn.onclick = loadGolden;
+const schedCreateBtn = $("#sched-create");
+if (schedCreateBtn) schedCreateBtn.onclick = async () => {
+  const target = (($("#sched-golden") || {}).value || "").trim();
+  if (!target) { toast("ยังไม่มีสคริปต์ทองให้ตั้งเวลา — เก็บรอบปัจจุบันเข้าคลังก่อน"); return; }
+  const body = {
+    name: (($("#sched-name") || {}).value || "").trim() || target,
+    kind: "golden", target,
+    interval_minutes: parseInt(($("#sched-interval") || {}).value || "1440", 10),
+    enabled: true,
+    webhook_url: (($("#sched-webhook") || {}).value || "").trim(),
+    max_repair_attempts: ($("#sched-repair") || {}).checked ? 1 : 0,
+  };
+  setBusy(schedCreateBtn, true, "กำลังสร้าง…");
+  try {
+    const r = await apiFetch("/api/schedules", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    toast(r.ok ? "สร้างตารางเวลาแล้ว" : "สร้างไม่สำเร็จ: " + (await r.text()));
+  } finally { setBusy(schedCreateBtn, false); }
+  loadSchedules();
+};
 const modelPresetsEl = $("#model-presets");
 if (modelPresetsEl) modelPresetsEl.addEventListener("click", (e) => {
   const card = e.target.closest(".model-card");

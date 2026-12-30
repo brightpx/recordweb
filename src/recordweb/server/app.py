@@ -82,8 +82,8 @@ class CleanupRequest(BaseModel):
 
 class ApiTestRequest(BaseModel):
     mode: str = "regression"  # regression | load | cases
-    users: int = 3
-    duration_s: float = 10
+    users: int = 5
+    duration_s: float = 15
     base_url: str = ""
 
 
@@ -2265,6 +2265,26 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         out_dir.mkdir(parents=True, exist_ok=True)
         result = compare_images(a, b, out_diff=out_dir / f"{diff_id}.png")
         return {**result, "diff": f"visual-diff/{diff_id}.png"}
+
+    @app.get("/api/bundles/{bundle_id}/screenshots")
+    def bundle_screenshots(bundle_id: str):
+        get_bundle(bundle_id)
+        shots = recordings / bundle_id / "screenshots"
+        items = []
+        if shots.is_dir():
+            for f in sorted(shots.glob("*.png")):
+                items.append(f"{bundle_id}/screenshots/{f.name}")
+        return {"screenshots": items}
+
+    @app.get("/api/visual-diff/{diff_id}")
+    def visual_diff_file(diff_id: str):
+        if (not diff_id.startswith("diff-") or "/" in diff_id or "\\" in diff_id
+                or ".." in diff_id):
+            raise HTTPException(404, "diff image not found")
+        f = recordings / "visual-diff" / f"{diff_id}.png"
+        if not f.is_file():
+            raise HTTPException(404, "diff image not found")
+        return FileResponse(f, media_type="image/png", filename=f.name)
 
     # ── Schedules (bots): golden reruns / agent tasks on an interval ──
     def _schedules_path() -> Path:
