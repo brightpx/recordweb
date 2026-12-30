@@ -31,7 +31,7 @@ def test_agent_run_status_stop_with_spawn_seam(tmp_path, monkeypatch):
     seen = {}
 
     def fake_spawn_agent(recordings_dir, run_id, url, task, max_steps, headed,
-                         model=None, resume=False):
+                         model=None, resume=False, reasoning_effort=None, keep_browser_open=False):
         seen["call"] = (run_id, url, task, max_steps, headed, model)
         seen["resume"] = resume
         runs = recordings_dir / "agent-runs"
@@ -67,6 +67,88 @@ def test_agent_run_requires_task(tmp_path, monkeypatch):
     client = TestClient(create_app(tmp_path))
     assert client.post("/api/agent/run", json={"task": "  "}).status_code == 400
     assert client.post("/api/agent/run", json={"url": "ftp://x", "task": "t"}).status_code == 400
+
+
+def test_agent_max_steps_default_and_cap_300(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_spawn_agent(recordings_dir, run_id, url, task, max_steps, headed,
+                         model=None, resume=False, reasoning_effort=None, keep_browser_open=False):
+        seen["max_steps"] = max_steps
+        return FakeProc(seen)
+
+    monkeypatch.setattr(server_app, "_spawn_agent", fake_spawn_agent)
+    client = TestClient(create_app(tmp_path))
+    # default when omitted
+    r = client.post("/api/agent/run", json={"url": "https://shop.example/", "task": "work"})
+    assert r.status_code == 200, r.text
+    assert seen["max_steps"] == 300
+    client.post("/api/agent/stop")
+    # cap at 300
+    r = client.post("/api/agent/run", json={
+        "url": "https://shop.example/", "task": "work", "max_steps": 999})
+    assert r.status_code == 200, r.text
+    assert seen["max_steps"] == 300
+    client.post("/api/agent/stop")
+    # UI field default + max
+    html = client.get("/").text
+    assert 'id="agent-max-steps"' in html
+    assert 'value="300"' in html
+    assert 'max="300"' in html
+    js = client.get("/static/app.js").text
+    assert '$("#agent-max-steps").value || "300"' in js
+
+
+def test_stale_profile_chrome_pids_selects_orphaned_mains_only():
+    profile = r"D:\recordweb\recordings\agent-profile"
+    procs = [
+        {"ProcessId": 100, "ParentProcessId": 9999, "Name": "chrome.exe",
+         "CommandLine": f'chrome.exe --user-data-dir={profile} --remote-debugging-port=9222'},
+        {"ProcessId": 101, "ParentProcessId": 100, "Name": "chrome.exe",
+         "CommandLine": f"chrome.exe --type=renderer --user-data-dir={profile}"},
+        {"ProcessId": 200, "ParentProcessId": 300, "Name": "chrome.exe",
+         "CommandLine": f"chrome.exe --user-data-dir={profile}"},
+        {"ProcessId": 300, "ParentProcessId": 1, "Name": "python.exe",
+         "CommandLine": "python -m recordweb.agent.runner"},
+        {"ProcessId": 400, "ParentProcessId": 9999, "Name": "chrome.exe",
+         "CommandLine": r"chrome.exe --user-data-dir=C:\other\profile"},
+        {"ProcessId": 500, "ParentProcessId": 9999, "Name": "notepad.exe",
+         "CommandLine": f"notepad {profile}"},
+    ]
+    assert server_app._stale_profile_chrome_pids(procs, profile) == [100]
+
+
+def test_reap_stale_profile_chromes_taskkills_orphaned_main(tmp_path, monkeypatch):
+    import json as _json
+    from types import SimpleNamespace
+
+    recordings = tmp_path / "recordings"
+    profile_dir = recordings / "agent-profile"
+    profile_dir.mkdir(parents=True)
+    profile = str(profile_dir.resolve())
+    procs = [
+        {"ProcessId": 100, "ParentProcessId": 9999, "Name": "chrome.exe",
+         "CommandLine": f"chrome.exe --user-data-dir={profile}"},
+        {"ProcessId": 200, "ParentProcessId": 300, "Name": "chrome.exe",
+         "CommandLine": f"chrome.exe --user-data-dir={profile}"},
+        {"ProcessId": 300, "ParentProcessId": 1, "Name": "python.exe",
+         "CommandLine": "python -m recordweb.agent.runner"},
+    ]
+    killed = []
+
+    def fake_run(cmd, **kwargs):
+        if cmd and cmd[0] == "powershell":
+            return SimpleNamespace(stdout=_json.dumps(procs), returncode=0)
+        if cmd and cmd[0] == "taskkill":
+            killed.append(cmd)
+            return SimpleNamespace(stdout="", returncode=0)
+        return SimpleNamespace(stdout="", returncode=0)
+
+    monkeypatch.setattr(server_app.subprocess, "run", fake_run)
+    if server_app.os.name == "nt":
+        server_app._reap_stale_profile_chromes(recordings)
+        assert len(killed) == 1
+        assert killed[0][1] == "/PID" and killed[0][2] == "100" and "/T" in killed[0]
 
 
 def test_make_agent_uses_local_chromium_browser(monkeypatch):

@@ -18,6 +18,7 @@
     <button class="tab-btn" data-tab="agent" role="tab">AI Agent (browser-use)</button>
     <button class="tab-btn" data-tab="settings" role="tab">ตั้งค่า</button>
   </nav>
+  <span id="token-total" class="status-pill" title="โทเค็นที่ AI ใช้ทั้งหมด (input+output)">🧮 —</span>
   <div id="status-pill" class="status-pill idle"><span class="dot"></span><span id="status-text">พร้อมบันทึก</span></div>
 </header>
 
@@ -114,14 +115,25 @@
       </div>
       <p class="hint" id="agent-model-hint">โมเดล: — · เปลี่ยนได้ในแท็บ “ตั้งค่า”</p>
       <p id="agent-session-info" class="session-info">💾 ยังไม่มีเซสชันที่บันทึกไว้ — งานแรกจะเริ่มเซสชันใหม่</p>
+      <div id="agent-viewing-run" class="session-info pending" hidden>
+        <span id="agent-viewing-text">👁 กำลังดูงานเก่า</span>
+        <button id="agent-view-live" class="btn ghost" type="button" title="กลับไปดูงานล่าสุด/กำลังทำอยู่">ดูงานล่าสุด</button>
+      </div>
+      <div id="agent-question" class="session-info pending" hidden>
+        <span id="agent-question-text"></span>
+        <button id="agent-question-answer" class="btn ghost" type="button" title="พิมพ์คำตอบในช่องงานที่ให้ทำ แล้วกดทำต่อในเซสชันล่าสุด">ตอบคำถามนี้</button>
+      </div>
       <label class="field-label" for="agent-url">URL เริ่มต้น (ไม่บังคับ)</label>
       <input id="agent-url" class="input" placeholder="https://เว็บที่ให้ agent ทำงาน…">
       <label class="field-label" for="agent-task">งานที่ให้ทำ</label>
-      <textarea id="agent-task" class="input" rows="3" placeholder="เช่น ค้นหาหนังสือเรื่อง Dune แล้วสรุปราคาแบบถูกสุดให้หน่อย"></textarea>
+      <textarea id="agent-task" class="input" rows="3" placeholder="พิมพ์คำสั่งต่อจากบทสนทนาเดิมได้เลย — AI จำประวัติการสนทนาและหน้าที่ทำค้างไว้ให้แล้ว ไม่ต้องพิมพ์งานเดิมซ้ำ"></textarea>
       <div class="row small scan-nums">
-        <label>ขั้นสูงสุด <input id="agent-max-steps" class="input" type="number" min="1" max="200" value="50"></label>
+        <label>ขั้นสูงสุด <input id="agent-max-steps" class="input" type="number" min="1" max="300" value="300"></label>
         <label class="check" title="เปิดหน้าต่างเบราว์เซอร์ให้เห็นขณะ agent ทำงาน">
           <input type="checkbox" id="agent-headed" checked> แสดงเบราว์เซอร์
+        </label>
+        <label class="check" title="จบงานแล้วไม่ปิดหน้าต่าง Chrome ให้ตรวจงานหรือทำต่อเอง ปิดหน้าต่างเอง (หรือกดหยุด) เมื่อต้องการจบ">
+          <input type="checkbox" id="agent-keep-open" checked> ไม่ปิดเบราว์เซอร์หลังจบงาน
         </label>
       </div>
       <div class="row">
@@ -129,7 +141,24 @@
         <button id="agent-new" class="btn ghost" disabled title="เริ่มบทสนทนาใหม่ (ไม่ใช้ประวัติเซสชันเดิม)">＋ เริ่มเซสชันใหม่</button>
         <button id="agent-stop" class="btn danger" disabled>■ หยุด</button>
       </div>
+      <div id="agent-workflow" class="workflow-bar">
+        <span class="muted small">หลังรันสำเร็จ:</span>
+        <button id="wf-collect" class="btn ghost" type="button" title="คัดลอกไฟล์หลักฐานของรอบที่เลือก/ล่าสุดมาเก็บถาวรใน Recordings">1 📁 เก็บหลักฐาน</button>
+        <button id="wf-export" class="btn ghost" type="button" title="ให้ AI เขียนสคริปต์ Playwright สะอาด ๆ จากรอบที่สำเร็จ (ข้อมูลทดสอบเป็นตัวแปร env สุ่มใหม่ทุกครั้งที่รัน)">2 📜 ให้ AI สร้างสคริปต์</button>
+        <button id="wf-replay" class="btn ghost" type="button" title="รันสคริปต์ซ้ำด้วยข้อมูลทดสอบใหม่ ผ่าน browser-use Repl">3 ▶ รันซ้ำข้อมูลใหม่</button>
+        <label class="muted small">รอบ <input id="wf-replay-count" class="input" type="number" min="1" max="20" value="1" style="width:4rem;display:inline-block;padding:.15rem .35rem" title="จำนวนรอบที่จะรันซ้ำ (ข้อมูลทดสอบถูกสุ่มใหม่ทุกรอบ)"></label>
+        <button id="wf-help" class="btn ghost" type="button" title="ให้ AI สำรวจและทำ flow ใหม่เมื่อ UI เปลี่ยนหรือสคริปต์พัง">4 🧭 ให้ AI ช่วยแก้</button>
+      </div>
+      <pre id="replay-log" hidden></pre>
+      <div id="evidence-panel" class="agent-chat" hidden>
+        <div class="agent-result-head">📁 หลักฐานของรอบนี้ <span class="muted small" id="evidence-count"></span></div>
+        <div id="evidence-grid" class="evidence-grid"></div>
+      </div>
       <p class="hint" id="agent-status">ใช้ key ของเซิร์ฟเวอร์ (RW_LLM_API_KEY หรือ provider ของ OpenCode ที่ login ไว้ เช่น opencode-go)</p>
+      <div id="agent-chat" class="agent-chat" hidden>
+        <div class="agent-result-head">💬 ประวัติการสนทนาในเซสชันนี้ <span class="muted small">(AI จำบริบทเหล่านี้ในงานถัดไป)</span></div>
+        <div id="agent-chat-turns"></div>
+      </div>
       <div id="agent-result" class="agent-result" hidden></div>
       <pre id="agent-log" hidden></pre>
     </section>
@@ -144,6 +173,7 @@
           <li>เลือก preset โมเดลของ OpenCode Go ที่จะใช้กับ AI Agent</li>
           <li>คลิกการ์ดเพื่อเลือก — บันทึกทันทีและใช้กับงานถัดไปโดยไม่ต้อง restart</li>
           <li>ดูราคาต่อ 1M token ในแต่ละการ์ด — รุ่น Flash ถูกกว่า kimi-k3 หลายสิบเท่า</li>
+          <li>เลือก reasoning effort (Low/Medium/High/Max) ได้ด้านบน — High/Max คิดละเอียดกว่าแต่ช้าและใช้ token มากกว่า</li>
         </ol>
       </div>
       <div class="settings-current">
@@ -154,6 +184,16 @@
         <div class="settings-row">
           <span class="muted">โมเดลที่จะใช้กับงานถัดไป</span>
           <span><b id="settings-effective">—</b> <span id="settings-source" class="badge">—</span></span>
+        </div>
+        <div class="settings-row">
+          <span class="muted">ระดับการคิดของโมเดล (reasoning effort)</span>
+          <span id="effort-controls" class="row small effort-controls">
+            <button type="button" class="btn ghost effort-btn" data-effort="" title="ใช้ค่าเริ่มต้นของโมเดล/เซิร์ฟเวอร์">ค่าเริ่มต้น</button>
+            <button type="button" class="btn ghost effort-btn" data-effort="low" title="คิดน้อย ตอบเร็ว ใช้ token น้อย">Low</button>
+            <button type="button" class="btn ghost effort-btn" data-effort="medium" title="สมดุลระหว่างความเร็วกับคุณภาพ">Medium</button>
+            <button type="button" class="btn ghost effort-btn" data-effort="high" title="คิดละเอียดมากขึ้น ช้าลง ใช้ token มากขึ้น">High</button>
+            <button type="button" class="btn ghost effort-btn" data-effort="max" title="คิดสูงสุด ช้าที่สุด ใช้ token มากที่สุด">Max</button>
+          </span>
         </div>
         <p class="hint" id="settings-note"></p>
         <div class="row small" style="margin-top:.45rem">

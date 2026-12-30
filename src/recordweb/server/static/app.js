@@ -5,8 +5,23 @@ let replayInfo = null; // {bundle, url, port} synced from server status
 let browserReplayInfo = null; // {bundle, url} HTML web replay, synced from server status
 let recordingRunning = false; // synced from server status; drives resume/stop button
 let scanWasRunning = false; // for scan-finished transition (reload bundle list)
-let agentWasRunning = false, lastAgentLog = "", lastAgentResultSig = "";
+let agentWasRunning = false, lastAgentLog = "", lastAgentResultSig = "", lastReplayLog = "";
 let agentSessionInfo = { exists: false }; // saved AI session metadata from status
+let viewingRunId = null; // agent run opened in the panel (null = live/latest)
+let latestAgentRunId = null; // most recently started run (from status poll)
+let agentRunningLive = false; // agent run in progress right now (from poll)
+let recordingLiveId = null; // bundle being recorded right now (from poll)
+let agentFormAuto = { url: "", task: "" }; // last auto-filled form values
+let agentSessionFormSig = ""; // session signature last restored into the form
+let agentTranscriptLoading = false;
+let chatCollapsed = new Set(); // turn indexes whose reasoning the user folded
+let agentTreeCollapsed = false; // sidebar: agent runs folded under the session
+let chatExpanded = new Set(); // turn indexes the user unfolded explicitly
+let chatTurnOpen = new Set(); // round indexes the user opened via the header
+let chatTurnClosed = new Set(); // round indexes the user folded via the header
+let chatRenderSig = ""; // signature of the last rendered transcript
+let chatStickBottom = true; // user is at the bottom of the history box
+let chatLastTurnCount = 0;
 let settingsData = null, settingsModels = null, settingsModelsLoaded = false, settingsSaving = false;
 
 // ── global progress + busy helpers ───────────────────────────────────
@@ -58,6 +73,7 @@ function activateTab(name) {
     loadSettings();
     loadSettingsModels();
   }
+  if (name === "agent") { loadAgentTranscript(); loadEvidence(); }
 }
 document.querySelectorAll(".tab-btn").forEach(b =>
   b.addEventListener("click", () => activateTab(b.dataset.tab)));
@@ -117,6 +133,108 @@ function originTab(b) {
 }
 const ORIGIN_LABELS = { record: "บันทึก", scan: "สแกน", agent: "AI Agent" };
 
+// Restore the agent form (starting URL + task) from the saved session (or
+// from a viewed run). Never overwrites text the user typed themselves:
+// a field is only auto-filled when empty or still holding the last
+// auto-filled value, unless force is set (explicit session/run click).
+function sessionFormSig(asess) {
+  return asess && asess.exists
+    ? `${asess.updated_at || ""}|${asess.last_url || ""}|${asess.last_task || ""}`
+    : "";
+}
+function autoFillAgentForm(url, task, force) {
+  const urlEl = $("#agent-url"), taskEl = $("#agent-task");
+  if (urlEl && url && (force || !urlEl.value.trim() || urlEl.value === agentFormAuto.url)) {
+    urlEl.value = url;
+    agentFormAuto.url = url;
+  }
+  if (taskEl && task && (force || !taskEl.value.trim() || taskEl.value === agentFormAuto.task)) {
+    taskEl.value = task;
+    agentFormAuto.task = task;
+  }
+}
+
+// Highlight which sidebar entry is the live session / currently running /
+// currently being viewed. There is ONE persistent AI session (continued
+// across runs); agent runs are its history entries.
+function syncSidebarHighlights() {
+  // Fallback for "latest run": after a server restart the in-memory
+  // agent_id is gone, so use the newest run item (backend lists runs
+  // newest-first) instead of highlighting nothing.
+  const firstRun = document.querySelector(
+    '.bundle-item[data-origin="agent"][data-session-id^="run-"]');
+  const liveRunId = latestAgentRunId
+    || (firstRun ? firstRun.dataset.sessionId : null);
+  document.querySelectorAll(".bundle-item").forEach(el => {
+    const id = el.dataset.sessionId || "";
+    if (el.dataset.origin === "agent") {
+      if (id === "agent-session") {
+        el.classList.add("current-session");
+        el.classList.toggle("running", !!agentRunningLive);
+      } else {
+        el.classList.toggle("running", !!agentRunningLive && id === liveRunId);
+        el.classList.toggle("active", id === (viewingRunId || liveRunId));
+      }
+    } else if (recordingLiveId) {
+      el.classList.toggle("running", id === recordingLiveId);
+    }
+  });
+}
+
+async function viewAgentRun(id) {
+  viewingRunId = id;
+  const banner = $("#agent-viewing-run"), txt = $("#agent-viewing-text");
+  if (txt) txt.textContent = `👁 กำลังดูประวัติงาน ${id} — ไม่ใช่งานล่าสุดที่กำลังทำอยู่`;
+  if (banner) banner.hidden = false;
+  syncSidebarHighlights();
+  try {
+    const r = await apiFetch(`/api/agent-runs/${encodeURIComponent(id)}`);
+    if (!r.ok) { toast("เปิดงานนี้ไม่สำเร็จ: " + (await r.text())); return; }
+    const d = await r.json();
+    if (viewingRunId !== id) return; // user switched away meanwhile
+    renderAgentResult(d);
+    loadEvidence();
+    autoFillAgentForm(d.url, d.task, true);
+    lastAgentResultSig = `view:${id}`;
+    const logEl = $("#agent-log");
+    if (logEl) {
+      if (d.log_tail) {
+        logEl.hidden = false;
+        logEl.textContent = d.log_tail;
+        logEl.scrollTop = logEl.scrollHeight;
+        lastAgentLog = d.log_tail;
+      } else if (!agentRunningLive) {
+        logEl.hidden = true;
+      }
+    }
+    const st = $("#agent-status");
+    if (st) st.textContent = d.error
+      ? `งาน ${id} ไม่สำเร็จ: ${String(d.error).slice(0, 120)}`
+      : `กำลังดูประวัติงาน ${id}`;
+  } catch (_) { toast("เปิดงานนี้ไม่สำเร็จ"); }
+}
+
+function showLiveAgentView() {
+  viewingRunId = null;
+  const banner = $("#agent-viewing-run");
+  if (banner) banner.hidden = true;
+  const rel = $("#agent-result");
+  if (rel) rel.hidden = true;
+  lastAgentResultSig = "";
+  lastAgentLog = "";
+  if (agentSessionInfo && agentSessionInfo.exists) {
+    // Chat-style composer: restore the continue-point URL, start the task
+    // box empty (history above shows what was ordered before).
+    autoFillAgentForm(agentSessionInfo.last_url, null, true);
+    const taskEl = $("#agent-task");
+    if (taskEl) { taskEl.value = ""; agentFormAuto.task = ""; }
+    agentSessionFormSig = sessionFormSig(agentSessionInfo);
+  }
+  loadAgentTranscript();
+  syncSidebarHighlights();
+  pollStatus();
+}
+
 async function loadBundles() {
   const btn = $("#refresh");
   const ul = $("#bundle-list");
@@ -135,12 +253,18 @@ async function loadBundles() {
         : '<li class="muted">ยังไม่มี recording — กด “เริ่มบันทึก” เพื่อสร้างอันแรก</li>';
       return;
     }
+    ul.classList.toggle("tree-collapsed", agentTreeCollapsed);
     shown.forEach((b, idx) => {
       const li = document.createElement("li");
       const origin = sessionOrigin(b);
       const isBundle = !b.kind || b.kind === "bundle";
+      const isAgentRun = b.kind === "agent-run";
+      const nextItem = shown[idx + 1];
       li.className = "bundle-item"
-        + (isBundle && b.id === current ? " active" : "");
+        + (isBundle && b.id === current ? " active" : "")
+        + (b.kind === "agent-session" ? " current-session" : "")
+        + (isAgentRun ? " tree-child" : "")
+        + (isAgentRun && (!nextItem || nextItem.kind !== "agent-run") ? " tree-last" : "");
       li.dataset.sessionId = b.id;
       li.dataset.origin = origin;
       li.style.animationDelay = `${idx * 45}ms`;
@@ -152,6 +276,20 @@ async function loadBundles() {
       badge.className = "bundle-origin origin-" + origin;
       badge.textContent = ORIGIN_LABELS[origin] || origin;
       bidEl.append(badge);
+      if (b.kind === "agent-session") {
+        const toggle = document.createElement("button");
+        toggle.type = "button";
+        toggle.className = "btn ghost tree-toggle";
+        toggle.textContent = agentTreeCollapsed ? "▸" : "▾";
+        toggle.title = "ยุบ/ขยายรอบการทำงานในเซสชันนี้";
+        toggle.onclick = (ev) => {
+          ev.stopPropagation();
+          agentTreeCollapsed = !agentTreeCollapsed;
+          ul.classList.toggle("tree-collapsed", agentTreeCollapsed);
+          toggle.textContent = agentTreeCollapsed ? "▸" : "▾";
+        };
+        bidEl.prepend(toggle);
+      }
       const burlEl = li.querySelector(".burl");
       if (b.start_url) {
         burlEl.textContent = b.start_url;
@@ -163,7 +301,7 @@ async function loadBundles() {
       if (b.kind === "agent-session") {
         const turns = (b.stats && (b.stats.turns ?? b.stats.entries)) ?? 0;
         metaText = [when, `${turns} งานที่จบ`,
-          b.in_progress ? "⏸ ค้าง/กำลังทำ" : "เซสชัน AI ที่บันทึกไว้",
+          b.in_progress ? "⏸ ค้าง/กำลังทำ" : "เซสชันปัจจุบันที่บันทึกไว้",
           b.has_browser_state ? "คุกกี้/localStorage บันทึกไว้" : ""].filter(Boolean).join(" · ");
       } else if (b.kind === "agent-run") {
         const steps = (b.stats && (b.stats.steps ?? b.stats.entries)) ?? 0;
@@ -176,15 +314,23 @@ async function loadBundles() {
       li.querySelector(".bmeta").textContent = metaText;
       li.onclick = () => {
         activateTab(originTab(b));
-        document.querySelectorAll(".bundle-item").forEach(el =>
-          el.classList.toggle("active", el === li));
-        if (isBundle) openBundle(b.id);
+        if (isBundle) {
+          document.querySelectorAll(".bundle-item").forEach(el =>
+            el.classList.toggle("active", el === li));
+          openBundle(b.id);
+        } else if (b.kind === "agent-session") {
+          showLiveAgentView();
+        } else if (b.kind === "agent-run") {
+          viewAgentRun(b.id);
+        }
       };
-      if (isBundle) {
       // Per-card delete (two-step inline confirm on the button itself).
+      // Bundles, the saved AI session, and past agent runs all get a delete
+      // button; rename stays bundle-only (it edits the bundle id).
       const delBtn = document.createElement("button");
       delBtn.className = "btn ghost delete-btn"; delBtn.textContent = "🗑";
-      delBtn.title = "ลบบันเดิลนี้";
+      delBtn.title = b.kind === "agent-session" ? "ลบเซสชัน AI ที่บันทึกไว้"
+        : b.kind === "agent-run" ? "ลบประวัติงาน AI นี้" : "ลบบันเดิลนี้";
       delBtn.onclick = async (ev) => {
         ev.stopPropagation();
         if (delBtn.dataset.confirm !== "1") {
@@ -200,9 +346,12 @@ async function loadBundles() {
         }
         setBusy(delBtn, true);
         try {
-          const r = await apiFetch(`/api/bundles/${b.id}`, { method: "DELETE" });
+          const delUrl = b.kind === "agent-session" ? "/api/agent-session"
+            : b.kind === "agent-run" ? `/api/agent-runs/${encodeURIComponent(b.id)}`
+            : `/api/bundles/${b.id}`;
+          const r = await apiFetch(delUrl, { method: "DELETE" });
           if (!r.ok) { toast("ลบไม่สำเร็จ: " + (await r.text())); return; }
-          toast(`ลบ ${b.id} แล้ว`);
+          toast(b.kind === "agent-session" ? "ลบเซสชัน AI แล้ว" : `ลบ ${b.id} แล้ว`);
           if (current === b.id) {
             current = null; selectedSeq = null; templateSeqs = null;
             $("#detail").hidden = true;
@@ -210,23 +359,51 @@ async function loadBundles() {
             if (replayInfo && replayInfo.bundle === b.id) replayInfo = null;
             if (browserReplayInfo && browserReplayInfo.bundle === b.id) browserReplayInfo = null;
           }
+          if (b.kind === "agent-run" && viewingRunId === b.id) {
+            viewingRunId = null;
+            lastAgentResultSig = ""; lastAgentLog = "";
+            const vb3 = $("#agent-viewing-run");
+            if (vb3) vb3.hidden = true;
+          }
           loadBundles();
+          loadAgentTranscript();
         } finally {
           delBtn.dataset.confirm = "";
           setBusy(delBtn, false);
           delBtn.textContent = "🗑"; delBtn.classList.remove("danger");
         }
       };
-      // Per-card rename (inline edit of the bundle id in place).
-      const renBtn = document.createElement("button");
-      renBtn.className = "btn ghost rename-btn"; renBtn.textContent = "✎";
-      renBtn.title = "เปลี่ยนชื่อบันเดิลนี้";
-      renBtn.onclick = (ev) => { ev.stopPropagation(); startInlineRename(li, b, renBtn, delBtn); };
-      li.append(renBtn);
       li.append(delBtn);
+      if (b.kind === "agent-run") {
+        const expBtn = document.createElement("button");
+        expBtn.className = "btn ghost export-btn"; expBtn.textContent = "📜";
+        expBtn.title = "ส่งออกสคริปต์รันซ้ำจากรอบนี้ (.py ในโฟลเดอร์ agent-runs)";
+        expBtn.onclick = async (ev) => {
+          ev.stopPropagation();
+          setBusy(expBtn, true);
+          try {
+            const r = await apiFetch(`/api/agent-runs/${encodeURIComponent(b.id)}/export-script`, { method: "POST" });
+            const d = await r.json().catch(() => ({}));
+            if (!r.ok) { toast("ส่งออกสคริปต์ไม่สำเร็จ: " + (d.detail || r.status)); return; }
+            toast(`ส่งออกสคริปต์ ${d.script} (${d.cells} ขั้น) แล้ว — กำลังดาวน์โหลด`);
+            downloadRunScript(b.id);
+          } catch (err) {
+            toast("ส่งออกสคริปต์ไม่สำเร็จ: " + err);
+          } finally { setBusy(expBtn, false); }
+        };
+        li.append(expBtn);
+      }
+      if (isBundle) {
+        // Per-card rename (inline edit of the bundle id in place).
+        const renBtn = document.createElement("button");
+        renBtn.className = "btn ghost rename-btn"; renBtn.textContent = "✎";
+        renBtn.title = "เปลี่ยนชื่อบันเดิลนี้";
+        renBtn.onclick = (ev) => { ev.stopPropagation(); startInlineRename(li, b, renBtn, delBtn); };
+        li.append(renBtn);
       }
       ul.append(li);
     });
+    syncSidebarHighlights();
   } finally { setBusy(btn, false); }
 }
 
@@ -588,16 +765,236 @@ function inlineMd(s) {
   t = t.replace(/`([^`]+)`/g, "<code>$1</code>");
   return t;
 }
-function renderAgentResult(res) {
-  const el = $("#agent-result");
-  if (!el || !res) return;
-  const md = String(res.final_result || res.error || "").replace(/<br\s*\/?>/gi, "\n");
-  const lines = md.split(/\r?\n/);
+function chatTranscriptSig(turns) {
+  const s = turns.map(t => `${(t.user || "").length}:${(t.reasoning || "").length}:${(t.reply || "").length}:${(t.reasoning || "").slice(-80)}`).join("|");
+  let h = 0;
+  for (let i = 0; i < s.length; i++) h = ((h * 31) + s.charCodeAt(i)) >>> 0;
+  return `${turns.length}:${h}`;
+}
+function downloadRunScript(runId) {
+  const a = document.createElement("a");
+  a.href = `/api/agent-runs/${encodeURIComponent(runId)}/script/download`;
+  a.download = `${runId}.py`;
+  document.body.append(a);
+  a.click();
+  a.remove();
+}
+async function loadEvidence() {
+  const panel = $("#evidence-panel"), grid = $("#evidence-grid"),
+        cnt = $("#evidence-count");
+  if (!panel || !grid) return;
+  const runId = workflowRunId();
+  if (!runId) { panel.hidden = true; return; }
+  try {
+    const r = await apiFetch(`/api/agent-runs/${encodeURIComponent(runId)}/evidence`);
+    if (!r.ok) { panel.hidden = true; return; }
+    const d = await r.json();
+    const files = d.files || [];
+    if (!files.length) { panel.hidden = true; grid.innerHTML = ""; return; }
+    panel.hidden = false;
+    if (cnt) cnt.textContent = `(${files.length} ไฟล์)`;
+    grid.innerHTML = "";
+    files.forEach(f => {
+      const item = document.createElement("div");
+      item.className = "evidence-item";
+      const url = `/api/agent-runs/${encodeURIComponent(runId)}/evidence/${f.path.split("/").map(encodeURIComponent).join("/")}`;
+      if (f.kind === "image") {
+        const img = document.createElement("img");
+        img.src = url; img.alt = f.name; img.loading = "lazy";
+        item.append(img);
+      } else {
+        const ph = document.createElement("div");
+        ph.className = "evidence-file";
+        ph.textContent = "📄";
+        item.append(ph);
+      }
+      const name = document.createElement("div");
+      name.className = "muted small evidence-name";
+      name.textContent = f.name;
+      name.title = f.name;
+      const open = document.createElement("a");
+      open.href = url; open.target = "_blank"; open.rel = "noopener";
+      open.textContent = "เปิดดู";
+      const dl = document.createElement("a");
+      dl.href = url; dl.download = f.name;
+      dl.textContent = "ดาวน์โหลด";
+      const row = document.createElement("div");
+      row.className = "evidence-actions";
+      row.append(open, dl);
+      item.append(name, row);
+      grid.append(item);
+    });
+  } catch (_) {}
+}
+async function loadAgentTranscript() {
+  const panel = $("#agent-chat"), box = $("#agent-chat-turns");
+  if (!panel || !box || agentTranscriptLoading) return;
+  agentTranscriptLoading = true;
+  try {
+    const r = await apiFetch("/api/agent-session/transcript");
+    if (!r.ok) return;
+    const d = await r.json();
+    const turns = d.turns || [];
+    if (!turns.length) {
+      panel.hidden = true; box.innerHTML = "";
+      chatCollapsed.clear(); chatExpanded.clear();
+      chatTurnOpen.clear(); chatTurnClosed.clear();
+      chatRenderSig = ""; chatLastTurnCount = 0;
+      return;
+    }
+    const sig = chatTranscriptSig(turns);
+    if (sig === chatRenderSig) return; // unchanged: keep DOM/fold state as-is
+    const isNewTurn = turns.length > chatLastTurnCount;
+    chatRenderSig = sig;
+    chatLastTurnCount = turns.length;
+    if (isNewTurn && turns.length >= 2) {
+      // The former latest round folds itself when a new round arrives,
+      // even if it was default-open (or explicitly opened) before.
+      const prevLatest = turns.length - 2;
+      chatTurnOpen.delete(prevLatest);
+      chatExpanded.delete(prevLatest);
+    }
+    panel.hidden = false;
+    box.innerHTML = "";
+    turns.forEach((t, i) => {
+      const div = document.createElement("div");
+      div.className = "chat-turn";
+      const turnOpen = chatTurnOpen.has(i)
+        || (!chatTurnClosed.has(i) && i === turns.length - 1);
+      const head = document.createElement("div");
+      head.className = "chat-head muted small";
+      head.title = "กดเพื่อพับ/กางรอบนี้";
+      const headText = document.createElement("span");
+      headText.textContent = `รอบที่ ${i + 1}`
+        + (t.successful === true ? " · ✓ สำเร็จ" : t.successful === false ? " · ไม่สำเร็จ" : "")
+        + (t.steps ? ` · ${t.steps} ขั้น` : "");
+      const chev = document.createElement("span");
+      chev.className = "chat-chevron";
+      chev.textContent = turnOpen ? "▾" : "▸";
+      head.append(headText, chev);
+      const bodyWrap = document.createElement("div");
+      bodyWrap.className = "chat-body";
+      bodyWrap.hidden = !turnOpen;
+      head.addEventListener("click", () => {
+        const willOpen = bodyWrap.hidden;
+        bodyWrap.hidden = !willOpen;
+        chev.textContent = willOpen ? "▾" : "▸";
+        if (willOpen) { chatTurnClosed.delete(i); chatTurnOpen.add(i); }
+        else { chatTurnClosed.add(i); chatTurnOpen.delete(i); }
+      });
+      const u = document.createElement("div");
+      u.className = "chat-user";
+      u.textContent = "👤 " + (t.user || "");
+      bodyWrap.append(u);
+      div.append(head, bodyWrap);
+      if (t.reasoning) {
+        const det = document.createElement("details");
+        // Default when entering the history: earlier rounds collapsed,
+        // only the latest round expanded — unless the user toggled it.
+        det.open = chatExpanded.has(i)
+          || (!chatCollapsed.has(i) && i === turns.length - 1);
+        // Record only real user clicks: the toggle event also fires for
+        // the programmatic default-open above, which froze that round in
+        // the expanded set forever. Click runs before the native toggle.
+        det.addEventListener("click", () => {
+          if (!det.open) { chatCollapsed.delete(i); chatExpanded.add(i); }
+          else { chatCollapsed.add(i); chatExpanded.delete(i); }
+        });
+        const sum = document.createElement("summary");
+        sum.textContent = "🧠 reasoning";
+        const body = document.createElement("div");
+        body.className = "chat-reasoning";
+        body.textContent = t.reasoning;
+        det.append(sum, body);
+        bodyWrap.append(det);
+      }
+      if (t.reply) {
+        const rp = document.createElement("div");
+        rp.className = "chat-reply";
+        rp.innerHTML = "🤖 " + resultBodyHtml(t.reply);
+        bodyWrap.append(rp);
+      }
+      box.append(div);
+    });
+    if (isNewTurn || chatStickBottom) box.scrollTop = box.scrollHeight;
+  } catch (_) {
+  } finally {
+    agentTranscriptLoading = false;
+  }
+}
+
+function jsonResultValueHtml(v) {
+  if (Array.isArray(v)) {
+    if (!v.length) return "";
+    return "<ul>" + v.map(item => {
+      if (item && typeof item === "object") {
+        return `<li>${escHtml(JSON.stringify(item).slice(0, 500))}</li>`;
+      }
+      return `<li>${inlineMd(String(item))}</li>`;
+    }).join("") + "</ul>";
+  }
+  if (v && typeof v === "object") {
+    return `<pre>${escHtml(JSON.stringify(v, null, 2).slice(0, 2000))}</pre>`;
+  }
+  return inlineMd(String(v));
+}
+
+function jsonResultHtml(obj) {
+  // Agents often return one-line JSON blobs (outcome/verified/not_completed/
+  // missing_evidence/notes). Render them as headed sections, not raw JSON.
+  const titles = {
+    success: "✓ ผ่าน/สำเร็จ", verified: "✓ ตรวจยืนยันแล้ว", completed: "✓ เสร็จแล้ว",
+    done: "✓ เสร็จแล้ว", not_completed: "ยังไม่เสร็จ", not_done: "ยังไม่เสร็จ",
+    pending: "รอดำเนินการ", remaining: "เหลืออยู่",
+    missing_evidence: "⚠️ หลักฐานที่ยังขาด", missing: "⚠️ ยังขาด",
+    blockers: "⛔ ตัวบล็อก", blocker: "⛔ ตัวบล็อก",
+    notes: "หมายเหตุ", note: "หมายเหตุ",
+    errors: "ข้อผิดพลาด", error: "ข้อผิดพลาด", warnings: "คำเตือน",
+  };
+  let html = "";
+  const used = new Set();
+  const lead = ["outcome", "status", "summary", "result"]
+    .find(k => typeof obj[k] === "string" && obj[k].trim());
+  if (typeof obj.success === "boolean") used.add("success");
+  if (lead) {
+    html += `<p class="result-lead">${inlineMd(obj[lead])}</p>`;
+    used.add(lead);
+  } else if (typeof obj.success === "boolean") {
+    html += `<p class="result-lead">${obj.success ? "✓ สำเร็จ" : "✗ ไม่สำเร็จ"}</p>`;
+  }
+  const section = (title, value) => {
+    if (value === undefined || value === null || value === "") return;
+    html += `<div class="result-section"><h4>${escHtml(title)}</h4>${jsonResultValueHtml(value)}</div>`;
+  };
+  if (Array.isArray(obj)) {
+    return jsonResultValueHtml(obj);
+  }
+  for (const key of Object.keys(obj)) {
+    if (used.has(key)) continue;
+    const title = titles[key.toLowerCase()];
+    if (title) section(title, obj[key]);
+  }
+  for (const key of Object.keys(obj)) {
+    if (used.has(key) || titles[key.toLowerCase()]) continue;
+    section(key, obj[key]);
+  }
+  return html;
+}
+
+function resultBodyHtml(text) {
+  const raw = String(text || "").trim();
+  if (raw.startsWith("{") || raw.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") return jsonResultHtml(parsed);
+    } catch (_) { /* fall through to the markdown-lite renderer */ }
+  }
+  const lines = raw.split(/\r?\n/);
   let html = "", inTable = false, inList = false;
   const closeTable = () => { if (inTable) { html += "</tbody></table>"; inTable = false; } };
   const closeList = () => { if (inList) { html += "</ul>"; inList = false; } };
-  for (const raw of lines) {
-    const line = raw.trim();
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
     if (line.includes("-") && /^(\|?[\s:|-]+\|?)$/.test(line)) continue;
     if (line.startsWith("|") && line.endsWith("|") && line.length > 2) {
       closeList();
@@ -624,6 +1021,14 @@ function renderAgentResult(res) {
     if (line) html += `<p>${inlineMd(line)}</p>`;
   }
   closeTable(); closeList();
+  return html;
+}
+
+function renderAgentResult(res) {
+  const el = $("#agent-result");
+  if (!el || !res) return;
+  const md = String(res.final_result || res.error || "").replace(/<br\s*\/?>/gi, "\n");
+  const html = resultBodyHtml(md);
   const head = res.error
     ? `✗ ไม่สำเร็จ: ${escHtml(String(res.error).slice(0, 160))}`
     : (res.successful ? "✓ สำเร็จ" : "เสร็จสิ้น (agent ตัดสินว่าไม่สำเร็จ)");
@@ -633,6 +1038,13 @@ function renderAgentResult(res) {
 }
 
 // ── settings tab: OpenCode Go model presets ──────────────────────────
+function fmtTokens(n) {
+  n = Number(n || 0);
+  if (!n) return "0";
+  if (n >= 1e6) return (n / 1e6).toFixed(n >= 1e7 ? 0 : 1) + "M";
+  if (n >= 1e3) return (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + "k";
+  return String(n);
+}
 function fmtPrice(v) {
   if (v === null || v === undefined || isNaN(Number(v))) return "—";
   const n = Number(v);
@@ -709,11 +1121,21 @@ function renderSettings() {
     notes.push("โหมด OpenCode Zen (ฟรี): ใช้บัญชี OpenCode ที่ login ไว้ในเครื่องนี้ และมีโควตาฟรีจำกัด");
   }
   if (noteEl) noteEl.textContent = notes.join(" · ");
-  if (resetEl) resetEl.disabled = !d.selected_model || settingsSaving;
+  if (resetEl) resetEl.disabled = !(d.selected_model || d.reasoning_effort) || settingsSaving;
+  document.querySelectorAll(".effort-btn").forEach(b => {
+    const v = b.dataset.effort || "";
+    b.classList.toggle("active", v === (d.reasoning_effort || ""));
+    b.classList.toggle("effective", !!d.effective_reasoning_effort
+      && v === d.effective_reasoning_effort && v !== (d.reasoning_effort || ""));
+    b.disabled = settingsSaving
+      || !(d.provider === "opencode-go" || d.provider === "opencode");
+  });
   const hintEl = $("#settings-hint");
   if (hintEl) hintEl.textContent = "ราคาเป็น USD ต่อ 1M token · เลือก preset แล้วใช้กับ AI Agent งานถัดไปทันที ไม่ต้อง restart";
   const mh = $("#agent-model-hint");
-  if (mh && d.effective_model) mh.textContent = `โมเดล: ${d.effective_model} · เปลี่ยนได้ในแท็บ “ตั้งค่า”`;
+  if (mh && d.effective_model) mh.textContent = `โมเดล: ${d.effective_model}`
+    + (d.effective_reasoning_effort ? ` · effort: ${d.effective_reasoning_effort}` : "")
+    + ` · เปลี่ยนได้ในแท็บ “ตั้งค่า”`;
   renderModelCards();
 }
 async function loadSettings() {
@@ -780,6 +1202,53 @@ async function saveModel(model) {
     renderSettings();
   }
 }
+async function saveReasoningEffort(effort) {
+  if (settingsSaving) return;
+  settingsSaving = true;
+  renderSettings();
+  try {
+    const r = await apiFetch("/api/settings", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reasoning_effort: effort || "" }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { toast("บันทึกไม่สำเร็จ: " + (d.detail || r.status)); return; }
+    settingsData = d;
+    if (settingsModels && Array.isArray(settingsModels.models)) {
+      settingsData.presets = settingsModels.models;
+    }
+    toast(effort ? `ตั้ง reasoning effort เป็น ${effort} สำหรับงานถัดไปแล้ว`
+      : "ใช้ reasoning effort ค่าเริ่มต้นของเซิร์ฟเวอร์แล้ว");
+  } catch (err) {
+    toast("บันทึกไม่สำเร็จ: " + err);
+  } finally {
+    settingsSaving = false;
+    renderSettings();
+  }
+}
+async function resetSettingsDefaults() {
+  if (settingsSaving) return;
+  settingsSaving = true;
+  renderSettings();
+  try {
+    const r = await apiFetch("/api/settings", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "", reasoning_effort: "" }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { toast("บันทึกไม่สำเร็จ: " + (d.detail || r.status)); return; }
+    settingsData = d;
+    if (settingsModels && Array.isArray(settingsModels.models)) {
+      settingsData.presets = settingsModels.models;
+    }
+    toast("รีเซ็ตโมเดลและ reasoning effort เป็นค่าเริ่มต้นของเซิร์ฟเวอร์แล้ว");
+  } catch (err) {
+    toast("บันทึกไม่สำเร็จ: " + err);
+  } finally {
+    settingsSaving = false;
+    renderSettings();
+  }
+}
 
 async function pollStatus() {
   try {
@@ -788,7 +1257,12 @@ async function pollStatus() {
     const startBtn = $("#start"), stopBtn = $("#stop");
     const startBusy = startBtn.classList.contains("busy");
     const stopBusy = stopBtn.classList.contains("busy");
+    const tokEl = $("#token-total");
+    if (tokEl) tokEl.textContent = "🧮 " + fmtTokens(s.agent_tokens_total) + " tokens";
     recordingRunning = !!s.running;
+    recordingLiveId = s.running ? (s.id || null) : null;
+    agentRunningLive = !!s.agent_running && !s.agent_waiting_close;
+    latestAgentRunId = s.agent_id || null;
     // While a recording is running, the resume button must act as stop.
     const resumeBtn = $("#resume-btn");
     if (resumeBtn && !resumeBtn.classList.contains("busy")) {
@@ -827,6 +1301,18 @@ async function pollStatus() {
     if (agentStartBtn && agentStopBtn) {
       const asess = s.agent_session || { exists: false };
       agentSessionInfo = asess;
+      // Pull the saved session's URL + task back into the form (once per
+      // session change; never while viewing an older run, never over text
+      // the user is typing).
+      if (!viewingRunId) {
+        const fsig = sessionFormSig(asess);
+        if (fsig !== agentSessionFormSig) {
+          agentSessionFormSig = fsig;
+          // URL = continue point (restored); task box stays empty like a
+          // chat composer — the transcript above carries the context.
+          autoFillAgentForm(asess.last_url, null, false);
+        }
+      }
       if (agentSessionEl) {
         if (asess.exists) {
           const when = asess.updated_at
@@ -842,6 +1328,7 @@ async function pollStatus() {
           agentSessionEl.textContent =
             head +
             (when ? ` · ${(sessRunning || sessInterrupted) ? "เริ่ม" : "อัปเดต"} ${when}` : "") +
+            (s.agent_tokens_used ? ` · ใช้ไป ~${fmtTokens(s.agent_tokens_used)} tokens ในเซสชันนี้` : "") +
             (asess.has_browser_state ? " · คุกกี้/localStorage บันทึกไว้" : "") +
             (asess.last_task ? ` · ${sessRunning ? "กำลังทำ" : sessInterrupted ? "ค้างที่" : "ล่าสุด"}: ${String(asess.last_task).slice(0, 80)}` : "");
           agentSessionEl.classList.add("saved");
@@ -852,32 +1339,80 @@ async function pollStatus() {
         }
       }
       const agentBusy = agentStartBtn.classList.contains("busy") || agentStopBtn.classList.contains("busy");
+      // Keep-open wait (job done, window still open) must not block starting
+      // the next run: the server ends the waiting runner gracefully first.
+      const waitingClose = !!s.agent_waiting_close;
       if (!agentBusy) {
-        agentStartBtn.disabled = !!s.agent_running;
-        agentStopBtn.disabled = !s.agent_running;
+        agentStartBtn.disabled = !!s.agent_running && !waitingClose;
+        agentStopBtn.disabled = !s.agent_running && !s.orphan_count;
         agentStartBtn.textContent = asess.exists ? "▶ ทำต่อในเซสชันล่าสุด" : "▶ เริ่มงาน";
         agentStartBtn.title = asess.exists
           ? "ทำงานต่อจากบทสนทนาและ session เว็บที่บันทึกไว้"
           : "เริ่มงานในเซสชันใหม่";
       }
       if (agentNewBtn && !agentNewBtn.classList.contains("busy")) {
-        agentNewBtn.disabled = !asess.exists || !!s.agent_running;
+        agentNewBtn.disabled = !asess.exists || (!!s.agent_running && !waitingClose);
       }
       if (agentStatus) {
-        if (s.agent_running) {
+        if (waitingClose) {
+          agentStatus.textContent = "งานเสร็จแล้ว — เบราว์เซอร์ยังเปิดอยู่: ปิดหน้าต่างเองเมื่อพร้อม, กดหยุด = จบโปรเซสงานโดยหน้าต่างยังอยู่ต่อ, กดทำต่อ/เริ่มงานใหม่ = ปิดหน้าต่างเก่าแล้วเริ่มรอบใหม่";
+        } else if (s.orphan_count && !s.agent_running) {
+          agentStatus.textContent = `มี runner ค้างอยู่เบื้องหลัง ${s.orphan_count} ตัว — กดหยุดเพื่อล้างตัวค้าง / กดทำต่อเพื่อเริ่มรอบใหม่ (ระบบจะเคลียร์ตัวเก่าให้ก่อน)`;
+        } else if (s.agent_running) {
           agentStatus.textContent = `กำลังทำงาน: ${(s.agent_task || "").slice(0, 60)}`;
-        } else if (s.agent_result) {
+        } else if (s.agent_result && !(viewingRunId && viewingRunId !== s.agent_id)) {
           agentStatus.textContent = s.agent_result.error
             ? `งานล่าสุดไม่สำเร็จ: ${String(s.agent_result.error).slice(0, 120)}`
             : `งานล่าสุดเสร็จ: ${String(s.agent_result.final_result || "ไม่มีข้อความสรุป").slice(0, 120)}`;
         }
       }
+      const pipe = s.pipeline;
+      if (agentStatus && pipe && pipe.status && pipe.status !== "idle") {
+        if (pipe.status === "generating") {
+          agentStatus.textContent = `กำลังสร้างสคริปต์อัตโนมัติจากรอบ ${pipe.run_id || ""} (ครั้งที่ ${pipe.attempts || 1})…`;
+        } else if (pipe.status === "ready") {
+          agentStatus.textContent = `สคริปต์พร้อมรันแล้ว (ขั้น 3)${pipe.ai_script ? ": " + pipe.ai_script : ""}${pipe.recorded ? " + ไฟล์บันทึก " + pipe.recorded : ""}`;
+        } else if (pipe.status === "failed") {
+          agentStatus.textContent = `สร้างสคริปต์อัตโนมัติไม่สำเร็จ${pipe.error ? ": " + String(pipe.error).slice(0, 100) : ""} — กดปุ่มขั้น 2 เพื่อลองใหม่`;
+        }
+      }
+      if (s.agent_running && !waitingClose) loadAgentTranscript();
+      const qCard = $("#agent-question"), qText = $("#agent-question-text");
+      if (qCard && qText) {
+        const showQuestion = !!s.agent_question && (!s.agent_running || waitingClose);
+        qCard.hidden = !showQuestion;
+        if (showQuestion) qText.textContent = "❓ AI ถามกลับ: " + s.agent_question;
+      }
+      const wfReplayBtn = $("#wf-replay");
+      if (wfReplayBtn) wfReplayBtn.disabled = !!(s.replay_script_running || (s.agent_running && !waitingClose));
+      const replayLogEl = $("#replay-log");
+      if (replayLogEl) {
+        const rtail = s.replay_log_tail || "";
+        if (rtail && rtail !== lastReplayLog) {
+          replayLogEl.hidden = false;
+          replayLogEl.textContent = rtail;
+          replayLogEl.scrollTop = replayLogEl.scrollHeight;
+          lastReplayLog = rtail;
+        }
+      }
       const modelHint = $("#agent-model-hint");
       if (modelHint && s.agent_model) {
-        modelHint.textContent = `โมเดล: ${s.agent_model} · เปลี่ยนได้ในแท็บ “ตั้งค่า”`;
+        modelHint.textContent = `โมเดล: ${s.agent_model}`
+          + (s.agent_reasoning_effort ? ` · effort: ${s.agent_reasoning_effort}` : "")
+          + ` · เปลี่ยนได้ในแท็บ “ตั้งค่า”`;
       }
+      // Viewing an older run from the sidebar: don't let the live poll
+      // overwrite its result/log. A newly running run takes over the view.
+      if (viewingRunId && s.agent_running && viewingRunId !== s.agent_id) {
+        viewingRunId = null;
+        lastAgentResultSig = "";
+        lastAgentLog = "";
+        const vb = $("#agent-viewing-run");
+        if (vb) vb.hidden = true;
+      }
+      const viewingOld = !!viewingRunId && viewingRunId !== s.agent_id;
       const tail = s.agent_log_tail || "";
-      if (agentLogEl && tail && tail !== lastAgentLog) {
+      if (!viewingOld && agentLogEl && tail && tail !== lastAgentLog) {
         agentLogEl.hidden = false;
         agentLogEl.textContent = tail;
         agentLogEl.scrollTop = agentLogEl.scrollHeight;
@@ -885,16 +1420,28 @@ async function pollStatus() {
       }
       const ares = s.agent_result;
       const sig = ares ? `${s.agent_id || ""}|${ares.steps || 0}|${(ares.final_result || "").length}|${ares.error || ""}` : "";
-      if (ares && sig !== lastAgentResultSig) {
+      if (!viewingOld && ares && sig !== lastAgentResultSig) {
         renderAgentResult(ares);
         lastAgentResultSig = sig;
       }
-      if (!ares && lastAgentResultSig) {
+      if (!viewingOld && !ares && lastAgentResultSig) {
         const rel = $("#agent-result");
         if (rel) rel.hidden = true;
         lastAgentResultSig = "";
       }
-      if (agentWasRunning && !s.agent_running) loadBundles(); // refresh agent entries in sidebar
+      if (agentWasRunning && !s.agent_running) { // refresh agent entries + chat history
+        loadBundles(); loadAgentTranscript();
+        const sf = s.agent_result && s.agent_result.script_file;
+        if (sf && String(sf).endsWith("-ai.py")) {
+          const targetId = String(sf).replace(/-ai\.py$/, "");
+          toast(`AI เขียนสคริปต์ ${sf} เสร็จแล้ว — กำลังดาวน์โหลด`);
+          const a = document.createElement("a");
+          a.href = `/api/agent-runs/${encodeURIComponent(targetId)}/ai-script/download`;
+          a.download = String(sf);
+          document.body.append(a); a.click(); a.remove();
+        }
+      }
+      syncSidebarHighlights();
       agentWasRunning = !!s.agent_running;
     }
     if (s.running) {
@@ -1016,13 +1563,20 @@ async function startAgent(btn, sessionMode) {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         url: $("#agent-url").value.trim(), task,
-        max_steps: parseInt($("#agent-max-steps").value || "50", 10),
+        max_steps: parseInt($("#agent-max-steps").value || "300", 10),
         headed: $("#agent-headed").checked,
+        keep_browser_open: $("#agent-keep-open") ? $("#agent-keep-open").checked : true,
         session: sessionMode,
       }),
     });
     const d = await r.json().catch(() => ({}));
     if (!r.ok) { toast("เริ่ม agent ไม่สำเร็จ: " + JSON.stringify(d)); return; }
+    viewingRunId = null;
+    lastAgentResultSig = "";
+    lastAgentLog = "";
+    const vb2 = $("#agent-viewing-run");
+    if (vb2) vb2.hidden = true;
+    syncSidebarHighlights();
     toast(sessionMode === "continue"
       ? "Agent กำลังทำงานต่อในเซสชันล่าสุด — ดูความคืบหน้าด้านล่าง"
       : "Agent กำลังเริ่มเซสชันใหม่ — ดูความคืบหน้าด้านล่าง");
@@ -1032,6 +1586,73 @@ $("#agent-start").onclick = () => startAgent(
   $("#agent-start"),
   (agentSessionInfo && agentSessionInfo.exists) ? "continue" : "new");
 $("#agent-new").onclick = () => startAgent($("#agent-new"), "new");
+const viewLiveBtn = $("#agent-view-live");
+if (viewLiveBtn) viewLiveBtn.onclick = () => showLiveAgentView();
+const chatBoxEl = $("#agent-chat-turns");
+if (chatBoxEl) chatBoxEl.addEventListener("scroll", () => {
+  chatStickBottom = (chatBoxEl.scrollHeight - chatBoxEl.scrollTop - chatBoxEl.clientHeight < 48);
+}, { passive: true });
+const questionAnswerBtn = $("#agent-question-answer");
+if (questionAnswerBtn) questionAnswerBtn.onclick = () => {
+  const taskEl = $("#agent-task");
+  if (taskEl) {
+    if (!taskEl.value.trim()) taskEl.value = "ตอบคำถาม: ";
+    taskEl.focus();
+    taskEl.setSelectionRange(taskEl.value.length, taskEl.value.length);
+    taskEl.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+};
+function workflowRunId() {
+  if (viewingRunId) return viewingRunId;
+  if (latestAgentRunId) return latestAgentRunId;
+  const el = document.querySelector('.bundle-item[data-origin="agent"][data-session-id^="run-"]');
+  return el ? el.dataset.sessionId : "";
+}
+async function workflowPost(btn, suffix, okMsg) {
+  const runId = workflowRunId();
+  if (!runId) { toast("ยังไม่มีรอบงาน AI ให้ดำเนินการ — รันงานแรกก่อน"); return null; }
+  setBusy(btn, true);
+  try {
+    const r = await apiFetch(`/api/agent-runs/${encodeURIComponent(runId)}${suffix}`, { method: "POST" });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { toast("ไม่สำเร็จ: " + (d.detail || r.status)); return null; }
+    if (okMsg) toast(okMsg(d));
+    return d;
+  } catch (err) {
+    toast("ไม่สำเร็จ: " + err);
+    return null;
+  } finally { setBusy(btn, false); }
+}
+const wfCollectBtn = $("#wf-collect");
+if (wfCollectBtn) wfCollectBtn.onclick = async () => {
+  const d = await workflowPost(wfCollectBtn, "/evidence/collect", dd => `เก็บหลักฐานรอบนี้แล้ว ${dd.copied} ไฟล์`);
+  if (d) loadEvidence();
+};
+const wfExportBtn = $("#wf-export");
+if (wfExportBtn) wfExportBtn.onclick = async () => {
+  // AI writes a clean standalone script from the successful round (in the
+  // same session); on completion pollStatus downloads it automatically.
+  await workflowPost(wfExportBtn, "/ai-script", () => "AI กำลังเขียนสคริปต์จากรอบนั้น — ดูความคืบหน้าใน log ด้านล่าง");
+};
+const wfReplayBtn2 = $("#wf-replay");
+if (wfReplayBtn2) wfReplayBtn2.onclick = async () => {
+  const countInput = $("#wf-replay-count");
+  const n = Math.min(20, Math.max(1, parseInt((countInput && countInput.value) || "1", 10) || 1));
+  const d = await workflowPost(wfReplayBtn2, `/run-script?count=${n}`, dd => `เริ่มรันซ้ำ ${dd.script} จำนวน ${dd.count || n} รอบ (ข้อมูลทดสอบถูกสุ่มใหม่ทุกรอบ)`);
+  if (d) { const rl = $("#replay-log"); if (rl) rl.hidden = false; }
+};
+const wfHelpBtn = $("#wf-help");
+if (wfHelpBtn) wfHelpBtn.onclick = () => {
+  const taskEl = $("#agent-task");
+  if (taskEl) {
+    if (!taskEl.value.trim()) {
+      taskEl.value = "สคริปต์รันซ้ำไม่ผ่าน ช่วยทำ flow เดิมใหม่ในเซสชันนี้ให้หน่อย แล้วสรุปว่าต้องแก้อะไร";
+    }
+    taskEl.focus();
+    taskEl.setSelectionRange(taskEl.value.length, taskEl.value.length);
+    taskEl.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+};
 $("#agent-stop").onclick = async () => {
   const btn = $("#agent-stop");
   setBusy(btn, true, "กำลังหยุด…");
@@ -1063,7 +1684,15 @@ if (modelPresetsEl) modelPresetsEl.addEventListener("click", (e) => {
 const settingsRefreshBtn = $("#settings-refresh");
 if (settingsRefreshBtn) settingsRefreshBtn.onclick = () => loadSettingsModels(true);
 const settingsResetBtn = $("#settings-reset");
-if (settingsResetBtn) settingsResetBtn.onclick = () => saveModel("");
+if (settingsResetBtn) settingsResetBtn.onclick = () => resetSettingsDefaults();
+const effortControlsEl = $("#effort-controls");
+if (effortControlsEl) effortControlsEl.addEventListener("click", (e) => {
+  const btn = e.target.closest(".effort-btn");
+  if (!btn || btn.disabled || settingsSaving) return;
+  const v = btn.dataset.effort || "";
+  if (settingsData && (settingsData.reasoning_effort || "") === v) return;
+  saveReasoningEffort(v);
+});
 $("#import-file").addEventListener("change", async (e) => {
   const f = e.target.files[0]; if (!f) return;
   const fd = new FormData(); fd.append("file", f);

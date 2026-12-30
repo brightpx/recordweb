@@ -88,3 +88,131 @@ def test_sidebar_ui_filter_agent_jump_and_independent_scroll(tmp_path):
     css = client.get("/static/style.css").text
     assert ".sidebar" in css and "calc(100vh" in css
     assert ".bundle-list" in css and "overflow-y:auto" in css
+
+
+def test_delete_agent_session_removes_saved_session_only(tmp_path):
+    _make_agent_session(tmp_path)
+    _make_agent_run(tmp_path)
+    client = TestClient(create_app(tmp_path))
+
+    r = client.delete("/api/agent-session")
+    assert r.status_code == 200, r.text
+    assert r.json()["deleted"] is True
+    assert not (tmp_path / "agent-session").exists()
+    # agent runs are separate entries and survive a session delete
+    ids = [b["id"] for b in client.get("/api/bundles").json()]
+    assert "agent-session" not in ids
+    assert "run-20261229-120000-abc123" in ids
+
+
+def test_delete_agent_run_removes_run_files(tmp_path):
+    _make_agent_run(tmp_path)
+    log = tmp_path / "agent-runs" / "run-20261229-120000-abc123.log"
+    log.write_text("log", encoding="utf-8")
+    client = TestClient(create_app(tmp_path))
+
+    r = client.delete("/api/agent-runs/run-20261229-120000-abc123")
+    assert r.status_code == 200, r.text
+    assert not (tmp_path / "agent-runs" / "run-20261229-120000-abc123.json").exists()
+    assert not log.exists()
+    assert client.get("/api/bundles").json() == []
+    # unknown / unsafe ids are rejected
+    assert client.delete("/api/agent-runs/run-nope").status_code == 404
+    assert client.delete("/api/agent-runs/..%2Fsettings").status_code in (400, 404)
+
+
+def test_delete_agent_session_blocked_while_agent_running(tmp_path, monkeypatch):
+    from recordweb.server import app as server_app
+
+    class _FakeProc:
+        pid = 4242
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+
+    def fake_spawn(recordings_dir, run_id, url, task, max_steps, headed,
+                   model=None, resume=False, reasoning_effort=None, keep_browser_open=False):
+        return _FakeProc()
+
+    _make_agent_session(tmp_path)
+    monkeypatch.setattr(server_app, "_spawn_agent", fake_spawn)
+    client = TestClient(create_app(tmp_path))
+    assert client.post("/api/agent/run", json={"task": "do"}).status_code == 200
+    assert client.delete("/api/agent-session").status_code == 409
+    assert (tmp_path / "agent-session").exists()
+    client.post("/api/agent/stop")
+    # the run started above is the current run: deleting it is also blocked
+    # only while running, so after stop it may be removed
+    assert client.delete("/api/agent-session").status_code == 200
+
+
+def test_sidebar_ui_agent_items_have_delete_buttons(tmp_path):
+    client = TestClient(create_app(tmp_path))
+    js = client.get("/static/app.js").text
+    assert "/api/agent-session" in js
+    assert "/api/agent-runs/" in js
+    assert "delete-btn" in js
+
+
+def test_get_agent_run_returns_that_runs_result_and_log(tmp_path):
+    _make_agent_run(tmp_path)
+    (tmp_path / "agent-runs" / "run-20261229-120000-abc123.log").write_text(
+        "step 1\nstep 2\n", encoding="utf-8")
+    client = TestClient(create_app(tmp_path))
+
+    r = client.get("/api/agent-runs/run-20261229-120000-abc123")
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["id"] == "run-20261229-120000-abc123"
+    assert d["successful"] is True
+    assert d["steps"] == 7
+    assert d["final_result"] == "SECRET_RESULT_TEXT_99"
+    assert "step 2" in d["log_tail"]
+
+
+def test_get_agent_run_unknown_is_404(tmp_path):
+    client = TestClient(create_app(tmp_path))
+    assert client.get("/api/agent-runs/run-nope").status_code == 404
+    assert client.get("/api/agent-runs/..%2Fsettings").status_code in (400, 404)
+
+
+def test_status_exposes_session_url_and_task_for_form_restore(tmp_path):
+    _make_agent_session(tmp_path)
+    client = TestClient(create_app(tmp_path))
+    d = client.get("/api/record/status").json()
+    sess = d["agent_session"]
+    assert sess["exists"] is True
+    assert sess["last_url"] == "https://shop.example/"
+    assert sess["last_task"] == "open shop"
+
+
+def test_agent_form_restores_url_and_task_from_session(tmp_path):
+    client = TestClient(create_app(tmp_path))
+    js = client.get("/static/app.js").text
+    # form fields are auto-filled from the saved session / viewed run
+    assert "autoFillAgentForm" in js
+    assert "agentFormAuto" in js
+    assert "last_url" in js
+    assert "last_task" in js
+
+
+def test_agent_panel_marks_current_session_and_viewed_run(tmp_path):
+    client = TestClient(create_app(tmp_path))
+    html = client.get("/").text
+    assert 'id="agent-viewing-run"' in html
+    js = client.get("/static/app.js").text
+    assert "viewAgentRun" in js
+    assert "viewingRunId" in js
+    assert "current-session" in js
+    css = client.get("/static/style.css").text
+    assert ".current-session" in css
+    assert ".bundle-item.running" in css

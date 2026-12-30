@@ -118,8 +118,9 @@ def test_agent_run_passes_saved_model_only_for_opencode_go(tmp_path, monkeypatch
     seen = {}
 
     def fake_spawn(recordings_dir, run_id, url, task, max_steps, headed,
-                   model=None, resume=False):
+                   model=None, resume=False, reasoning_effort=None, keep_browser_open=False):
         seen["model"] = model
+        seen["reasoning_effort"] = reasoning_effort
         return _FakeProc()
 
     monkeypatch.setattr(server_app, "_spawn_agent", fake_spawn)
@@ -197,3 +198,131 @@ def test_settings_tab_in_static_ui(tmp_path):
     assert "/api/settings" in js and "/api/settings/models" in js
     css = client.get("/static/style.css").text
     assert ".model-card" in css and ".model-grid" in css
+
+
+def test_reasoning_effort_persists_and_clears(tmp_path, monkeypatch):
+    monkeypatch.setenv("RW_AGENT_PROVIDER", "opencode-go")
+    monkeypatch.delenv("RW_REASONING_EFFORT", raising=False)
+    client = TestClient(create_app(tmp_path))
+    d = client.get("/api/settings").json()
+    assert d["reasoning_effort"] == ""
+    assert d["effective_reasoning_effort"] == ""
+
+    r = client.post("/api/settings", json={"reasoning_effort": "high"})
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["reasoning_effort"] == "high"
+    assert d["effective_reasoning_effort"] == "high"
+    saved = json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))
+    assert saved["reasoning_effort"] == "high"
+
+    # posting only a model must not clear the saved effort
+    client.post("/api/settings", json={"model": "glm-5.3-flash"})
+    assert client.get("/api/settings").json()["reasoning_effort"] == "high"
+
+    # explicit empty clears back to the server default
+    r2 = client.post("/api/settings", json={"reasoning_effort": ""})
+    assert r2.status_code == 200
+    assert r2.json()["effective_reasoning_effort"] == ""
+
+
+def test_reasoning_effort_valid_levels_and_env_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv("RW_AGENT_PROVIDER", "opencode-go")
+    client = TestClient(create_app(tmp_path))
+    for level in ("low", "medium", "high", "max"):
+        r = client.post("/api/settings", json={"reasoning_effort": level})
+        assert r.status_code == 200, (level, r.text)
+        assert r.json()["effective_reasoning_effort"] == level
+    assert client.post("/api/settings",
+                       json={"reasoning_effort": "ultra"}).status_code == 400
+    # env provides the effective value when nothing is saved
+    client.post("/api/settings", json={"reasoning_effort": ""})
+    monkeypatch.setenv("RW_REASONING_EFFORT", "medium")
+    assert client.get("/api/settings").json()["effective_reasoning_effort"] == "medium"
+
+
+def test_agent_run_passes_saved_reasoning_effort(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_spawn(recordings_dir, run_id, url, task, max_steps, headed,
+                   model=None, resume=False, reasoning_effort=None,
+                   keep_browser_open=False):
+        seen["reasoning_effort"] = reasoning_effort
+        return _FakeProc()
+
+    monkeypatch.setattr(server_app, "_spawn_agent", fake_spawn)
+    monkeypatch.setenv("RW_AGENT_PROVIDER", "opencode-go")
+    monkeypatch.delenv("RW_REASONING_EFFORT", raising=False)
+    client = TestClient(create_app(tmp_path))
+    client.post("/api/settings", json={"reasoning_effort": "max"})
+    assert client.post("/api/agent/run", json={"task": "do"}).status_code == 200
+    assert seen["reasoning_effort"] == "max"
+    st = client.get("/api/record/status").json()
+    assert st["agent_reasoning_effort"] == "max"
+    client.post("/api/agent/stop")
+    # non-OpenCode providers ignore the saved effort
+    monkeypatch.setenv("RW_AGENT_PROVIDER", "openai")
+    assert client.post("/api/agent/run", json={"task": "do"}).status_code == 200
+    assert seen["reasoning_effort"] is None
+
+
+def test_runner_build_llm_passes_reasoning_effort(monkeypatch):
+    import sys
+    import types
+
+    captured = {}
+
+    class FakeChat:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    llm_mod = types.ModuleType("browser_use.llm")
+    llm_mod.ChatOpenAI = FakeChat
+    llm_mod.ChatAnthropic = FakeChat
+    llm_mod.ChatGoogle = FakeChat
+    bu_mod = types.ModuleType("browser_use")
+    bu_mod.llm = llm_mod
+    monkeypatch.setitem(sys.modules, "browser_use", bu_mod)
+    monkeypatch.setitem(sys.modules, "browser_use.llm", llm_mod)
+
+    from recordweb.agent.runner import build_llm
+    build_llm({"RW_AGENT_PROVIDER": "openai", "RW_LLM_API_KEY": "sk-test",
+               "RW_REASONING_EFFORT": "high"})
+    assert captured.get("reasoning_effort") == "high"
+    captured.clear()
+    build_llm({"RW_AGENT_PROVIDER": "openai", "RW_LLM_API_KEY": "sk-test"})
+    assert captured.get("reasoning_effort") is None
+
+
+def test_runner_cli_reasoning_effort_override(tmp_path, monkeypatch):
+    from recordweb.agent import runner
+    seen = {}
+
+    async def fake_run_task(url, task, max_steps=50, headed=True, use_vision=True,
+                            **kwargs):
+        seen["effort"] = os.environ.get("RW_REASONING_EFFORT")
+        return {"url": url, "task": task, "successful": True,
+                "final_result": "ok", "steps": 1, "error": None}
+
+    monkeypatch.setattr(runner, "run_task", fake_run_task)
+    monkeypatch.delenv("RW_REASONING_EFFORT", raising=False)
+    out = tmp_path / "out.json"
+    code = runner.main(["--task", "t", "--out", str(out),
+                        "--reasoning-effort", "low"])
+    assert code == 0
+    assert seen["effort"] == "low"
+    result = json.loads(out.read_text(encoding="utf-8"))
+    assert result["reasoning_effort"] == "low"
+
+
+def test_settings_tab_has_reasoning_effort_controls(tmp_path):
+    client = TestClient(create_app(tmp_path))
+    html = client.get("/").text
+    assert 'id="effort-controls"' in html
+    for level in ("low", "medium", "high", "max"):
+        assert f'data-effort="{level}"' in html
+    js = client.get("/static/app.js").text
+    assert "reasoning_effort" in js
+    assert "effort-controls" in js
+    css = client.get("/static/style.css").text
+    assert ".effort-btn" in css
