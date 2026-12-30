@@ -634,6 +634,101 @@ def phase3():
     check(3, "token totals exposed", _tokens)
 
 
+def phase4():
+    run_id_box = {}
+
+    def _agent_run():
+        pw = os.environ.get("RW_MAKER_PASSWORD", "")
+        if not pw:
+            raise SkipCheck("RW_MAKER_PASSWORD not set (needed to mask/report safely)")
+        task = (
+            "งานอ่านอย่างเดียว ห้ามสร้าง/แก้ไข/ลบข้อมูลใด ๆ ทั้งสิ้น: "
+            "login maker ด้วยบัญชีเดิมจากบทสนทนา -> ไปเมนู Customer -> Customer Overview "
+            "-> อ่านข้อความแสดงจำนวนรายการทั้งหมดในตาราง (เช่น '1 to 20 of N') แล้วรายงานตัวเลขนั้น "
+            "ห้ามกรอกข้อมูลในฟอร์ม ห้ามกด Create/Save/Submit ใด ๆ")
+        r = httpx.post(BASE + "/api/agent/run", json={
+            "url": "https://amc-core-dev.tbn.co.th/index.html", "task": task,
+            "max_steps": 40, "headed": True, "session": "continue",
+            "keep_browser_open": True}, timeout=30)
+        assert r.status_code == 200, r.text[:200]
+        run_id = r.json()["id"]
+        run_id_box["run_id"] = run_id
+        rec = wait_agent_done(run_id, timeout=1500)
+        assert rec.get("successful"), f"agent not successful: {str(rec.get('error'))[:120]}"
+        assert (rec.get("steps") or 0) > 0
+        state = load_state()
+        state.setdefault("runs", {})["readonly"] = run_id
+        state.setdefault("bundles", {})["readonly"] = f"{run_id}.record"
+        save_state(state)
+        return f"steps={rec.get('steps')}"
+
+    def _bundle():
+        run_id = run_id_box.get("run_id") or (load_state().get("runs") or {}).get("readonly")
+        assert run_id, "no readonly run id (run 4.1 first)"
+        root = RECORDINGS / f"{run_id}.record"
+        assert root.is_dir(), "recorded bundle missing"
+        entries = root / "entries.jsonl"
+        n_entries = sum(1 for _ in entries.open(encoding="utf-8", errors="replace")) \
+            if entries.exists() else 0
+        types = set()
+        clicks = root / "clicks.jsonl"
+        if clicks.exists():
+            for ln in clicks.read_text(encoding="utf-8", errors="replace").splitlines():
+                try:
+                    types.add(str(json.loads(ln).get("type")))
+                except Exception:
+                    pass
+        assert n_entries > 0
+        assert "nav" in types and ({"click", "input"} & types), f"click types={types}"
+        return f"entries={n_entries} types={sorted(types)}"
+
+    def _pipeline():
+        run_id = run_id_box.get("run_id") or (load_state().get("runs") or {}).get("readonly")
+        assert run_id, "no readonly run id"
+        pipe = wait_pipeline(run_id, timeout=900)
+        assert pipe.get("status") == "ready", f"pipeline={pipe}"
+        ai_py = RECORDINGS / "agent-runs" / f"{run_id}-ai.py"
+        rec_py = RECORDINGS / "agent-runs" / f"{run_id}-recorded.py"
+        assert ai_py.is_file() and rec_py.is_file()
+        compile(ai_py.read_text(encoding="utf-8", errors="replace"), str(ai_py), "exec")
+        return f"attempts={pipe.get('attempts')} ai+recorded exist"
+
+    def _transcript():
+        r = httpx.get(BASE + "/api/agent-session/transcript", timeout=30)
+        assert r.status_code == 200, r.text[:200]
+        data = r.json()
+        turns = data.get("turns") if isinstance(data, dict) else data
+        assert isinstance(turns, list) and turns, "no transcript turns"
+        has_reasoning = any(
+            (t.get("reasoning") or t.get("thinking")) for t in turns if isinstance(t, dict))
+        return f"turns={len(turns)} reasoning_somewhere={has_reasoning}"
+
+    def _delete_writer_run():
+        st = get_status()
+        writer_id = st.get("agent_id") or ""
+        assert str(writer_id).endswith("-script"), f"agent_id={writer_id!r} not a writer run"
+        d = httpx.request("DELETE", f"{BASE}/api/agent-runs/{writer_id}", timeout=30)
+        assert d.status_code == 200, d.text[:200]
+        again = httpx.request("DELETE", f"{BASE}/api/agent-runs/{writer_id}", timeout=30)
+        assert again.status_code == 404
+        return "writer run deleted"
+
+    def _cleanup():
+        for _ in range(2):
+            httpx.post(BASE + "/api/agent/stop", timeout=60)
+            time.sleep(2)
+        st = get_status()
+        assert not st.get("agent_running")
+        return "stopped twice, not running"
+
+    check(4, "agent read-only continue run succeeds", _agent_run)
+    check(4, "recorded bundle with clicks", _bundle)
+    check(4, "auto pipeline ready + scripts compile", _pipeline)
+    check(4, "transcript turns readable", _transcript)
+    check(4, "delete writer run record", _delete_writer_run)
+    check(4, "double-stop cleanup", _cleanup)
+
+
 def _not_implemented():
     raise SkipCheck("phase not implemented yet")
 
@@ -643,7 +738,7 @@ PHASES = [
     (1, "record/replay/scan on local fixture", phase1),
     (2, "bundle mgmt, exports, secret gate, visual diff", phase2),
     (3, "settings and tokens", phase3),
-    (4, "AI agent read-only + recording + pipeline", _not_implemented),
+    (4, "AI agent read-only + recording + pipeline", phase4),
     (5, "full business flow + workflow 1-4 (gated)", _not_implemented),
     (6, "api tests, loadtests, golden, schedules, storage", _not_implemented),
     (7, "resilience: busy guard, orphan restart, host guard", _not_implemented),
