@@ -1525,6 +1525,7 @@ async function pollStatus() {
               if (bgState === "repairing") return "failed";
               if (pipe.verified) return "done";
               if (bgState === "queued") return "";
+              if (bgState === "writer") return (pipe.repair_attempts || 0) > 0 ? "failed" : "skip";
               if (bgState === "done" && (pipe.repair_attempts || 0) > 0) return "failed";
               return "skip";
             }
@@ -1532,6 +1533,7 @@ async function pollStatus() {
               if (bgState === "repairing") return "active";
               if (pipe.verified) return (pipe.repair_attempts || 0) > 0 ? "done" : "skip";
               if (bgState === "done" && (pipe.repair_attempts || 0) > 0) return "failed";
+              if (bgState === "writer" && (pipe.repair_attempts || 0) > 0) return "failed";
               return "";
             }
             if (stage === "ready") return st === "ready" ? "done" : (st === "failed" ? "failed" : "");
