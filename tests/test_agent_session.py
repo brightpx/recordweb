@@ -1914,9 +1914,10 @@ def test_run_script_endpoint_spawns_exported_script(tmp_path):
 def test_agent_workflow_buttons_in_ui(tmp_path):
     client = TestClient(create_app(tmp_path))
     html = client.get("/").text
-    for element_id in ("agent-workflow", "wf-collect", "wf-export",
-                       "wf-replay", "wf-help"):
+    for element_id in ("agent-workflow", "wf-collect", "wf-replay", "wf-help"):
         assert f'id="{element_id}"' in html, element_id
+    # AI script creation was cut entirely: standard path is codegen only
+    assert 'id="wf-export"' not in html
     js = client.get("/static/app.js").text
     assert "/evidence/collect" in js
     assert "/run-script" in js
@@ -2122,64 +2123,21 @@ def test_runner_main_writes_ai_script_out(tmp_path, monkeypatch):
     assert script_out.read_text(encoding="utf-8") == "print('ai-script-body')\n"
 
 
-def test_ai_script_endpoint_spawns_writer_run(tmp_path, monkeypatch):
-    seen = {}
-
-    def fake_spawn(recordings_dir, run_id, url, task, max_steps, headed,
-                   model=None, resume=False, reasoning_effort=None,
-                   keep_browser_open=False, script_out=None):
-        seen.update(run_id=run_id, resume=resume, script_out=script_out,
-                    headed=headed, task=task, max_steps=max_steps,
-                    reasoning_effort=reasoning_effort)
-        return FakeProc()
+def test_ai_script_creation_endpoint_removed(tmp_path, monkeypatch):
+    # Standard pipeline only: AI must not create scripts (manual or auto).
+    def boom(*a, **k):
+        raise AssertionError("must not spawn an AI writer")
 
     runs = tmp_path / "agent-runs"
     runs.mkdir()
     (runs / "run-src1.json").write_text(json.dumps(
         {"successful": True, "final_result": "ok", "steps": 3,
          "url": "https://shop.test/start"}), encoding="utf-8")
-    monkeypatch.setattr(server_app, "_spawn_agent", fake_spawn)
+    monkeypatch.setattr(server_app, "_spawn_agent", boom)
     client = TestClient(create_app(tmp_path))
-    r = client.post("/api/agent-runs/run-src1/ai-script")
-    assert r.status_code == 200, r.text
-    assert r.json()["started"] is True
-    assert seen["resume"] is True
-    assert "exact=False" in seen["task"]
-    assert "visible=false" in seen["task"]
-    assert "ห้ามใช้ fill_field กับ combobox" in seen["task"]
-    assert "exact match ทุก label ก่อน substring" in seen["task"]
-    assert "toLowerCase()" in seen["task"]
-    assert "aria-checked" in seen["task"]
-    assert "date.today()" in seen["task"]
-    # script-writing turn: low effort + few steps (fast by design)
-    assert seen["reasoning_effort"] == "low"
-    assert seen["max_steps"] == 6
-    assert str(seen["script_out"]).endswith("run-src1-ai.py")
-    assert "RW_TEST_SEED" in seen["task"]
-    client.post("/api/agent/stop")
-    assert client.post("/api/agent-runs/run-nope/ai-script").status_code == 404
-
-
-def test_bundle_clicks_summary_redacts_values_and_caps(tmp_path):
-    bundle = tmp_path / "run-x.record"
-    bundle.mkdir()
-    events = [
-        {"seq": 1, "type": "nav", "url": "https://ex.test/a?token=99887766",
-         "t_offset_ms": 0, "viewport": {}},
-        {"seq": 2, "type": "input", "selector": "#phone", "input": "0812345678",
-         "t_offset_ms": 5, "viewport": {}},
-        {"seq": 3, "type": "click", "selector": "text=Submit for Approval",
-         "t_offset_ms": 9, "viewport": {}},
-    ]
-    (bundle / "clicks.jsonl").write_text(
-        "\n".join(json.dumps(e) for e in events), encoding="utf-8")
-    s = server_app._bundle_clicks_summary(bundle, limit=2)
-    assert "ex.test/a" in s
-    assert "99887766" not in s
-    assert "0812345678" not in s
-    assert "#phone" in s
-    assert "more events omitted" in s
-    assert server_app._bundle_clicks_summary(tmp_path / "missing.record") == ""
+    assert client.post("/api/agent-runs/run-src1/ai-script").status_code == 404
+    assert not hasattr(server_app, "_spawn_ai_script_writer")
+    assert not hasattr(server_app, "_ai_script_task")
 
 
 def test_auto_pipeline_begin_writes_codegen_without_spawning_writer(tmp_path, monkeypatch):
@@ -2240,7 +2198,7 @@ def test_status_exposes_pipeline_idle_by_default(tmp_path):
     assert st["pipeline"]["status"] == "idle"
 
 
-def test_run_script_prefers_ai_script(tmp_path):
+def test_run_script_prefers_recorded_over_legacy_ai(tmp_path):
     import time as _time
 
     runs = tmp_path / "agent-runs"
@@ -2252,32 +2210,128 @@ def test_run_script_prefers_ai_script(tmp_path):
                                      encoding="utf-8")
     (runs / "run-rs1-ai.py").write_text('print("ai-script-marker")\n',
                                         encoding="utf-8")
+    (runs / "run-rs1-recorded.py").write_text(
+        'print("recorded-marker")\n', encoding="utf-8")
     client = TestClient(create_app(tmp_path))
     r = client.post("/api/agent-runs/run-rs1/run-script?count=1")
     assert r.status_code == 200, r.text
+    assert r.json()["script"] == "run-rs1-recorded.py"
     deadline = _time.time() + 15
     tail = ""
     while _time.time() < deadline:
         st = client.get("/api/record/status").json()
         tail = st.get("replay_log_tail") or ""
-        if "ai-script-marker" in tail and not st.get("replay_script_running"):
+        if "recorded-marker" in tail and not st.get("replay_script_running"):
             break
         _time.sleep(0.3)
-    assert "ai-script-marker" in tail
+    assert "recorded-marker" in tail
+    assert "ai-script-marker" not in tail
     assert "cell-export-marker" not in tail
 
 
-def test_codegen_repair_task_masks_digits_and_points_at_file():
-    task = server_app._codegen_repair_task(
-        "run-x", r"D:\recordweb\recordings\agent-runs\run-x-recorded.py",
-        "failed at 0812345678 somewhere")
-    assert "run-x-recorded.py" in task
-    assert "0812345678" not in task
-    assert "<digits>" in task
-    assert "RW_MAKER_PASSWORD" in task
+def test_no_automatic_agent_repair_helpers_remain():
+    # Automatic repair must never spawn a full-session agent: the pipeline
+    # and schedules heal deterministically offline only. (Manual step-4
+    # "ให้ AI ช่วยแก้" stays a user-initiated action.) AI script creation
+    # is cut entirely too: codegen is the only script builder.
+    assert not hasattr(server_app, "_codegen_repair_task")
+    assert not hasattr(server_app, "_repair_task")
+    assert not hasattr(server_app, "_spawn_ai_script_writer")
+    assert not hasattr(server_app, "_ai_script_task")
 
 
-def test_run_script_prefers_verified_codegen_then_ai(tmp_path):
+def test_auto_pipeline_begin_no_codegen_fails_without_spawning_writer(tmp_path, monkeypatch):
+    recordings = tmp_path / "recordings"
+    (recordings / "agent-runs").mkdir(parents=True)
+    (recordings / "agent-runs" / "run-sparse1.json").write_text(json.dumps(
+        {"successful": True, "url": "https://shop.test/start"}), encoding="utf-8")
+    bundle = recordings / "run-sparse1.record"
+    bundle.mkdir()  # empty: no clicks/entries -> neither codegen nor network export
+    seen = {}
+
+    def fake_spawn(*a, **k):
+        seen["called"] = True
+        return FakeProc()
+
+    monkeypatch.setattr(server_app, "_spawn_agent", fake_spawn)
+    # force the no-script branch (empty bundles otherwise still yield a
+    # trivial network-export script from _write_recorded_export)
+    monkeypatch.setattr(server_app, "_write_recorded_export", lambda *a, **k: None)
+    state = {}
+    assert server_app._auto_pipeline_begin(recordings, state, "run-sparse1") is False
+    assert not seen.get("called")
+    assert state["pipeline"]["status"] == "failed"
+
+
+def _heal_bundle(tmp_path, dom_html):
+    from recordweb.exporter.codegen import generate_codegen_script
+
+    bundle = tmp_path / "run-h1.record"
+    bundle.mkdir(parents=True)
+    events = [
+        {"seq": 1, "type": "nav", "url": "https://ex.test/login",
+         "t_offset_ms": 100, "viewport": {}},
+        {"seq": 2, "type": "click",
+         "selector": {"tag": "button", "css": "#old-login-btn",
+                      "id": "old-login-btn", "ariaLabel": "SIGN IN"},
+         "point": {"x": 1, "y": 2}, "t_offset_ms": 200, "viewport": {}},
+        {"seq": 3, "type": "input",
+         "selector": {"tag": "input", "type": "password",
+                      "css": "#old-pw", "id": "old-pw"},
+         "input": {"value": None, "value_length": 9, "field_type": "password"},
+         "t_offset_ms": 300, "viewport": {}},
+    ]
+    (bundle / "clicks.jsonl").write_text(
+        "\n".join(json.dumps(e) for e in events), encoding="utf-8")
+    dom = bundle / "dom"
+    dom.mkdir()
+    (dom / "0001.html").write_text(dom_html, encoding="utf-8")
+    script = tmp_path / "run-h1-recorded.py"
+    script.write_text(generate_codegen_script(bundle), encoding="utf-8")
+    return bundle, script
+
+
+def test_pipeline_offline_heal_and_verify_repairs_script(tmp_path):
+    bundle, script = _heal_bundle(
+        tmp_path,
+        "<html><body><form><label for='p1'>Password</label>"
+        "<input id='p1' type='password'>"
+        "<button id='new-login-btn' aria-label='SIGN IN'>›</button>"
+        "</form></body></html>")
+    result = server_app._offline_heal_and_verify(bundle, script)
+    assert result["available"] is True
+    assert result["verified"] is True
+    assert result["heal_attempts"] >= 1
+    compile(script.read_text(encoding="utf-8"), str(script), "exec")
+
+
+def test_pipeline_should_detect_new_run_after_previous_done():
+    f = server_app._pipeline_should_detect_new_run
+    prev = {"status": "ready", "background": "done", "run_id": "run-old"}
+    # a newer finished agent run must be detected even though the
+    # previous pipeline is ready/done (regression: tick returned early)
+    assert f(prev, "run-new", True) is True
+    # same run already handled by that pipeline
+    assert f({**prev, "run_id": "run-new"}, "run-new", True) is False
+    # agent still working (not waiting-done) -> no detection yet
+    assert f(prev, "run-new", False) is False
+    # writer turns never trigger a fresh pipeline
+    assert f(prev, "run-new-script", True) is False
+    assert f(prev, "", True) is False
+    assert f({}, "run-new", True) is True
+
+
+def test_pipeline_offline_heal_and_verify_stops_when_unhealable(tmp_path):
+    bundle, script = _heal_bundle(
+        tmp_path, "<html><body><p>nothing here</p></body></html>")
+    result = server_app._offline_heal_and_verify(bundle, script)
+    assert result["available"] is True
+    assert result["verified"] is False
+    # bounded: deterministic passes only, never an unbounded/agent loop
+    assert result["heal_attempts"] <= 3
+
+
+def test_run_script_prefers_verified_codegen_then_recorded(tmp_path):
     import time as _time
 
     runs = tmp_path / "agent-runs"
@@ -2311,17 +2365,19 @@ def test_run_script_prefers_verified_codegen_then_ai(tmp_path):
     assert script == "run-v1-recorded.py"
     assert "recorded-marker-run-v1" in tail
     tail, script = _run_and_tail("run-v2")
-    assert script == "run-v2-ai.py"
-    assert "ai-marker-run-v2" in tail
+    # unverified: recorded codegen wins; legacy AI file ignored entirely
+    assert script == "run-v2-recorded.py"
+    assert "recorded-marker-run-v2" in tail
+    assert "ai-marker-run-v2" not in tail
 
 
-def test_agent_ui_ai_script_button(tmp_path):
+def test_agent_ui_ai_script_button_removed(tmp_path):
     client = TestClient(create_app(tmp_path))
     html = client.get("/").text
-    assert "ให้ AI สร้างสคริปต์" in html
+    assert "ให้ AI สร้างสคริปต์" not in html
+    assert 'id="wf-export"' not in html
     js = client.get("/static/app.js").text
-    assert "/ai-script" in js
-    assert "script_file" in js
+    assert "wfExportBtn" not in js
 
 
 def test_make_agent_uses_cdp_url_when_recording(monkeypatch):

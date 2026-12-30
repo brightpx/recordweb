@@ -478,6 +478,7 @@ class RecorderSession:
                sel.get("css") or sel.get("id") or "",
                point.get("x"), point.get("y"),
                payload.get("scroll_x"), payload.get("scroll_y"),
+               payload.get("key"),
                inp.get("value_length"))
         if key in seen:
             return
@@ -485,7 +486,12 @@ class RecorderSession:
         while len(seen) > 20000:
             seen.pop(next(iter(seen)))
         self.writer.append_jsonl("events.jsonl", payload)
-        if self.click_mode and payload.get("type") in ("click", "input", "submit", "nav", "scroll"):
+        if payload.get("type") in ("click", "input", "key"):
+            try:
+                self._snapshot_dirty = True
+            except Exception:
+                pass
+        if self.click_mode and payload.get("type") in ("click", "input", "submit", "nav", "scroll", "key"):
             self._click_seq += 1
             row = {k: v for k, v in payload.items() if k != "t"}
             row["seq"] = self._click_seq
@@ -580,14 +586,58 @@ class RecorderSession:
         ws.on("framesent", lambda f: record("sent", f))
         ws.on("framereceived", lambda f: record("received", f))
 
+    def _snapshot_index_row(self, name, trigger, url=""):
+        try:
+            row = {"file": name,
+                   "t_offset_ms": int((time.monotonic() - self._start_mono) * 1000)
+                   if getattr(self, "_start_mono", None) else 0,
+                   "seq": getattr(self, "_click_seq", 0),
+                   "trigger": trigger, "url": url}
+            self.writer.append_jsonl("dom/index.jsonl", row)
+        except Exception:
+            pass
+
+    def _snapshot_now(self, page, trigger="action"):
+        self._shot += 1
+        name = f"{self._shot:04d}.html"
+        (self.root / "dom" / name).write_text(
+            page.content(), encoding="utf-8", errors="replace")
+        self._snapshot_index_row(name, trigger, page.url or "")
+
+    def _maybe_snapshot_action(self, pages):
+        if not getattr(self, "_snapshot_dirty", False):
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_last_snapshot_at", 0.0) < 1.0:
+            return
+        target = None
+        for pg in pages:
+            try:
+                if pg.url.startswith(("http://", "https://")):
+                    target = pg
+                    break
+            except Exception:
+                continue
+        if target is None:
+            return
+        self._snapshot_dirty = False
+        self._last_snapshot_at = now
+        try:
+            self._snapshot_now(target, "action")
+        except Exception as exc:
+            self._snapshot_error = repr(exc)
+            print(f"record: action snapshot failed: {exc!r}", file=sys.stderr)
+
     def _on_navigated(self, page, frame):
         try:
             if frame.parent_frame is not None:
                 return
             self._shot += 1
             page.screenshot(path=str(self.root / "screenshots" / f"{self._shot:04d}.png"))
-            (self.root / "dom" / f"{self._shot:04d}.html").write_text(
+            _name = f"{self._shot:04d}.html"
+            (self.root / "dom" / _name).write_text(
                 page.content(), encoding="utf-8", errors="replace")
+            self._snapshot_index_row(_name, "nav", page.url or "")
         except Exception:
             pass
 
@@ -622,6 +672,7 @@ class RecorderSession:
             if not pumped:
                 break
             self._drain_collector()
+            self._maybe_snapshot_action(pages)
 
     def request_stop(self):
         (self.root / "STOP").write_text("stop", encoding="utf-8")
@@ -669,6 +720,14 @@ class RecorderSession:
                 self._drain_collector()
             except Exception:
                 pass
+        try:
+            if getattr(self, "_snapshot_dirty", False):
+                self._snapshot_dirty = False
+                _pg = getattr(self, "page", None)
+                if _pg is not None:
+                    self._snapshot_now(_pg, "action")
+        except Exception:
+            pass
         try:
             snapshot = self.page.evaluate(
                 """() => ({url: location.href,

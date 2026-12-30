@@ -20,7 +20,7 @@ function renderPipeDetail() {
     record: ["บันทึกขณะรัน", `ไฟล์บันทึก: ${p.recorded || "—"}`, `รอบ: ${p.run_id || "—"}`, `เริ่มไปป์ไลน์: ${p.started_at || "—"}`],
     generate: ["สร้างสคริปต์", `codegen (พร้อมใช้ทันที): ${p.recorded || "—"}`, `AI เขียนสคริปต์: ${p.ai_script || "ยังไม่ได้สร้าง"}`, `รอบสร้าง: ${p.attempts || 0}`],
     verify: ["ยืนยันสคริปต์", p.verified ? `ยืนยันแล้ว ✓ ${p.verified_at || ""}${p.level ? ` (${p.level})` : ""}` : bg === "verifying" ? "กำลังตรวจ locator และเล่น API ซ้ำเบื้องหลัง…" : bg === "repairing" ? "ยืนยันไม่ผ่าน กำลังซ่อม…" : bg === "queued" ? "รอยืนยันเบื้องหลัง…" : (p.error || "ยังไม่ยืนยัน")],
-    repair: ["ซ่อมอัตโนมัติ", `ซ่อมไปแล้ว: ${p.repair_attempts || 0} รอบ`, bg === "repairing" ? "กำลังให้ AI แก้สคริปต์…" : p.verified ? ((p.repair_attempts || 0) > 0 ? "ซ่อมจนผ่าน ✓" : "ไม่ต้องซ่อม (ผ่านรอบแรก)") : (p.repair_attempts || 0) > 0 ? "ซ่อมครบแล้วยังไม่ผ่าน" : "ยังไม่ต้องซ่อม"],
+    repair: ["ซ่อมออฟไลน์", `ซ่อม locator จาก snapshot ไปแล้ว: ${p.repair_attempts || 0} รอบ (ไม่ใช้ AI, ไม่รันสด)`, bg === "repairing" ? "กำลังซ่อม locator ออฟไลน์…" : p.verified ? ((p.repair_attempts || 0) > 0 ? "ซ่อมจนผ่าน ✓" : "ไม่ต้องซ่อม (ผ่านรอบแรก)") : (p.repair_attempts || 0) > 0 ? "ซ่อมออฟไลน์แล้วยังไม่ผ่าน — กดขั้น 4 ให้ AI ช่วยแก้เองได้" : "ยังไม่ต้องซ่อม"],
     ready: ["พร้อมรัน", `ตัวหลักที่จะใช้: ${p.verified && p.recorded ? p.recorded : (p.ai_script || p.recorded || "—")}`, p.verified ? "ยืนยันแล้ว ✓ กดปุ่มขั้น 3 ได้เลย" : "กดปุ่มขั้น 3 เพื่อลองรัน หรือรอรอบยืนยันเบื้องหลังจนเสร็จ"],
   };
   el.textContent = (lines[selectedPipeStage] || []).join("\n");
@@ -1498,9 +1498,9 @@ async function pollStatus() {
             : pipe.status === "verifying"
               ? `🤖 กำลังยืนยันสคริปต์อัตโนมัติจากรอบ ${pipe.run_id || ""}…`
             : pipe.status === "repairing"
-              ? `🤖 กำลังซ่อมสคริปต์อัตโนมัติ (รอบที่ ${pipe.repair_attempts || 1})…`
+              ? `🤖 กำลังซ่อม locator ออฟไลน์ (รอบที่ ${pipe.repair_attempts || 1})…`
             : pipe.status === "ready"
-              ? `🤖 สคริปต์พร้อมรันแล้ว (ขั้น 3)${pipe.ai_script ? ": " + pipe.ai_script : ""}${pipe.recorded ? " + ไฟล์บันทึก " + pipe.recorded : ""}${pipe.verified ? " (ยืนยันแล้ว ✓)" : ""}${pipe.background === "verifying" ? " · กำลังยืนยันเบื้องหลัง…" : pipe.background === "repairing" ? " · กำลังซ่อมเบื้องหลัง…" : pipe.background === "writer" ? " · กำลังขัดเกลาด้วย AI เบื้องหลัง…" : pipe.background === "queued" ? " · รอยืนยันเบื้องหลัง…" : ""}`
+              ? `🤖 สคริปต์พร้อมรันแล้ว (ขั้น 3)${pipe.ai_script ? ": " + pipe.ai_script : ""}${pipe.recorded ? " + ไฟล์บันทึก " + pipe.recorded : ""}${pipe.verified ? " (ยืนยันแล้ว ✓)" : ""}${pipe.background === "verifying" ? " · กำลังยืนยัน/ซ่อม locator ออฟไลน์เบื้องหลัง…" : pipe.background === "repairing" ? " · กำลังซ่อม locator ออฟไลน์เบื้องหลัง…" : pipe.background === "writer" ? " · กำลังขัดเกลาด้วย AI เบื้องหลัง…" : pipe.background === "queued" ? " · รอยืนยันเบื้องหลัง…" : ""}`
               : `🤖 สร้างสคริปต์อัตโนมัติไม่สำเร็จ${pipe.error ? ": " + String(pipe.error).slice(0, 100) : ""} — กดปุ่มขั้น 2 เพื่อลองใหม่`;
         } else {
           pipeEl.hidden = true;
@@ -1557,8 +1557,6 @@ async function pollStatus() {
       const pipeBusy = !!(pipe && (pipe.status === "generating"
         || ["writer", "verifying", "repairing"].includes(pipe.background || "")));
       for (const [id, tip, extra] of [
-        ["wf-export", "ไปป์ไลน์/เอเจนต์กำลังทำงาน — สคริปต์กำลังถูกสร้างหรือยืนยันอยู่",
-         !!(s.agent_running && !s.agent_waiting_close)],
         ["wf-collect", "เอเจนต์/ไปป์ไลน์กำลังทำงาน — เก็บหลักฐานหลังจบงานเพื่อไม่ให้หลักฐานสลับรอบ",
          !!s.agent_running],
       ]) {
@@ -1826,12 +1824,6 @@ if (wfCollectBtn) wfCollectBtn.onclick = async () => {
   const d = await workflowPost(wfCollectBtn, "/evidence/collect", dd => `เก็บหลักฐานรอบนี้แล้ว ${dd.copied} ไฟล์`);
   if (d) loadEvidence();
 };
-const wfExportBtn = $("#wf-export");
-if (wfExportBtn) wfExportBtn.onclick = async () => {
-  // AI writes a clean standalone script from the successful round (in the
-  // same session); on completion pollStatus downloads it automatically.
-  await workflowPost(wfExportBtn, "/ai-script", () => "AI กำลังเขียนสคริปต์จากรอบนั้น — ดูความคืบหน้าใน log ด้านล่าง");
-};
 const wfReplayBtn2 = $("#wf-replay");
 if (wfReplayBtn2) wfReplayBtn2.onclick = async () => {
   const countInput = $("#wf-replay-count");
@@ -1935,12 +1927,12 @@ async function loadGolden() {
       };
       const schedBtn = document.createElement("button");
       schedBtn.className = "btn ghost"; schedBtn.type = "button"; schedBtn.textContent = "⏰";
-      schedBtn.title = "ตั้งตารางเวลารายวัน (ซ่อมอัตโนมัติเมื่อพัง)";
+      schedBtn.title = "ตั้งตารางเวลารายวัน (พังแล้วแจ้งเตือน ไม่ซ่อมด้วย agent อัตโนมัติ)";
       schedBtn.onclick = async () => {
         const rr = await apiFetch("/api/schedules", {
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ name: g.name + " (รายวัน)", kind: "golden", target: g.name,
-                                 interval_minutes: 1440, enabled: true, max_repair_attempts: 1 }),
+                                 interval_minutes: 1440, enabled: true, max_repair_attempts: 0 }),
         });
         toast(rr.ok ? "ตั้งตารางเวลาแล้ว" : "ตั้งเวลาไม่สำเร็จ: " + (await rr.text()));
         loadSchedules();
@@ -2031,7 +2023,7 @@ if (schedCreateBtn) schedCreateBtn.onclick = async () => {
     interval_minutes: parseInt(($("#sched-interval") || {}).value || "1440", 10),
     enabled: true,
     webhook_url: (($("#sched-webhook") || {}).value || "").trim(),
-    max_repair_attempts: ($("#sched-repair") || {}).checked ? 1 : 0,
+    max_repair_attempts: 0, // automatic agent repair is banned; failed runs finish + notify
   };
   setBusy(schedCreateBtn, true, "กำลังสร้าง…");
   try {

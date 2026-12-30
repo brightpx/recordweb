@@ -217,7 +217,8 @@ def test_pipeline_steps_ui_present(tmp_path):
     js = client.get("/static/app.js").text
     assert "pipeline-steps" in js
     assert "กำลังยืนยันสคริปต์อัตโนมัติ" in js
-    assert "กำลังซ่อมสคริปต์อัตโนมัติ" in js
+    assert "กำลังซ่อม locator ออฟไลน์" in js
+    assert "กำลังให้ AI แก้สคริปต์" not in js
     assert "renderPipeDetail" in js
 
 

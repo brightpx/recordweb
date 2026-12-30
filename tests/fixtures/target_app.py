@@ -10,6 +10,10 @@ TOKEN = "tok-fixed-12345"
 
 HTML = """<!doctype html><html><body>
 <h1>Fixture Tickets</h1>
+<input id="combo" role="combobox" aria-label="City" placeholder="City">
+<input id="name" placeholder="Name">
+<input id="pw" type="password" placeholder="Password">
+<select id="sel"><option value="a">Alpha</option><option value="b">Beta</option></select>
 <button id="login">Login</button>
 <button id="seats">Load seats</button>
 <button id="order">Order A1</button>

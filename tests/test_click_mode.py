@@ -147,6 +147,76 @@ def test_collector_records_best_locator_at_action_time(base_url, tmp_path):
     assert best.get("count") == 1
 
 
+def test_collector_captures_combobox_enter_selection(base_url, tmp_path):
+    pytest.importorskip("playwright")
+    root = tmp_path / "combo.record"
+    with RecorderSession(root, base_url, headed=False,
+                         profile_dir=tmp_path / "prof", click_mode=True) as rec:
+        rec.page.fill("#combo", "Bangkok")
+        rec.page.keyboard.press("Enter")
+        rec.page.wait_for_timeout(900)
+    clicks = read_bundle(root).jsonl("clicks.jsonl")
+    keys = [c for c in clicks if c.get("type") == "key" and c.get("key") == "Enter"]
+    assert keys, clicks
+    assert (keys[0].get("selector") or {}).get("id") == "combo"
+    inputs = [c for c in clicks if c.get("type") == "input"
+              and (c.get("selector") or {}).get("id") == "combo"]
+    assert inputs and inputs[0]["input"]["value"] == "Bangkok", inputs
+
+
+def test_collector_captures_real_values_when_enabled(base_url, tmp_path):
+    pytest.importorskip("playwright")
+    root = tmp_path / "values.record"
+    with RecorderSession(root, base_url, headed=False,
+                         profile_dir=tmp_path / "prof", click_mode=True,
+                         click_values=True) as rec:
+        rec.page.fill("#name", "student-x")
+        rec.page.fill("#pw", "secret-x")
+        rec.page.wait_for_timeout(900)
+    clicks = read_bundle(root).jsonl("clicks.jsonl")
+    by_id = {}
+    for c in clicks:
+        if c.get("type") == "input":
+            by_id[(c.get("selector") or {}).get("id")] = (c.get("input") or {}).get("value")
+    assert by_id.get("name") == "student-x", by_id
+    assert by_id.get("pw") == "secret-x", by_id
+
+
+def test_collector_captures_special_keys_and_select_change(base_url, tmp_path):
+    pytest.importorskip("playwright")
+    root = tmp_path / "keys.record"
+    with RecorderSession(root, base_url, headed=False,
+                         profile_dir=tmp_path / "prof", click_mode=True,
+                         click_values=True) as rec:
+        rec.page.focus("#combo")
+        rec.page.keyboard.press("ArrowDown")
+        rec.page.select_option("#sel", "b")
+        rec.page.wait_for_timeout(900)
+    clicks = read_bundle(root).jsonl("clicks.jsonl")
+    keys = [c.get("key") for c in clicks if c.get("type") == "key"]
+    assert "ArrowDown" in keys, clicks
+    sel_inputs = [c for c in clicks if c.get("type") == "input"
+                  and (c.get("selector") or {}).get("id") == "sel"]
+    assert sel_inputs and sel_inputs[-1]["input"]["value"] == "b", sel_inputs
+
+
+def test_recorder_snapshots_dom_after_actions_throttled(base_url, tmp_path):
+    pytest.importorskip("playwright")
+    root = tmp_path / "snap.record"
+    with RecorderSession(root, base_url, headed=False,
+                         profile_dir=tmp_path / "prof", click_mode=True) as rec:
+        rec.page.click("#login")
+        rec.page.wait_for_timeout(2500)
+    dom = root / "dom"
+    files = sorted(dom.glob("*.html")) if dom.is_dir() else []
+    assert len(files) >= 2, files
+    index = dom / "index.jsonl"
+    assert index.is_file()
+    import json as _json
+    rows = [_json.loads(x) for x in index.read_text(encoding="utf-8").splitlines() if x.strip()]
+    assert len(rows) >= 2 and all("t_offset_ms" in r for r in rows)
+
+
 def test_collector_source_uses_queue_and_blur_flush():
     from pathlib import Path
 

@@ -498,7 +498,8 @@ def _start_agent_recording(session_dir, out_path, headed, start_url):
                 rec = RecorderSession(bundle_dir, start_url=start_url or "",
                                       headed=True, profile_dir=profile,
                                       cdp_url=f"http://127.0.0.1:{port}",
-                                      click_mode=True, collector=True)
+                                      click_mode=True, collector=True,
+                                      click_values=True)
                 holder["session"] = rec
                 rec.start()
                 rec.wait_until_stopped()

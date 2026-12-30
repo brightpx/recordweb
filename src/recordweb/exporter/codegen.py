@@ -23,6 +23,7 @@ import os
 import random
 import re
 import time
+from datetime import date, timedelta
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
@@ -51,6 +52,45 @@ def _fresh_postcode(rng):
     return str(rng.randint(10000, 99999))
 
 
+_FRESH_FIRST_TH = ["สมชาย", "สมหญิง", "นภา", "อรุณ", "วิชัย", "รัตน์", "กมล", "พิมพ์", "ธนากร", "สิริ"]
+_FRESH_LAST_TH = ["ใจดี", "สุขสันต์", "วงศ์ไทย", "เจริญสุข", "พิทักษ์", "แสงทอง", "มั่งมี", "ศรีสุข"]
+_FRESH_FIRST_EN = ["Somchai", "Somying", "Napa", "Arun", "Wichai", "Rattana", "Kamol", "Phim"]
+_FRESH_LAST_EN = ["Jaidee", "Suksan", "Wongthai", "Charoensuk", "Pithak", "Saengthong"]
+
+
+def _fresh_first_name(rng, english=False):
+    return rng.choice(_FRESH_FIRST_EN if english else _FRESH_FIRST_TH)
+
+
+def _fresh_last_name(rng, english=False):
+    return rng.choice(_FRESH_LAST_EN if english else _FRESH_LAST_TH)
+
+
+def _fresh_birth_date(rng):
+    return f"{rng.randint(1, 28):02d}/{rng.randint(1, 12):02d}/{rng.randint(1985, 2005)}"
+
+
+def _fresh_issue_date(rng):
+    return (date.today() - timedelta(days=rng.randint(30, 1500))).strftime("%d/%m/%Y")
+
+
+def _fresh_expiry_date(rng):
+    return (date.today() + timedelta(days=rng.randint(1000, 3000))).strftime("%d/%m/%Y")
+
+
+def _fresh_date(rng):
+    return (date.today() - timedelta(days=rng.randint(1, 3650))).strftime("%d/%m/%Y")
+
+
+def _fresh_text(rng):
+    return f"Test{rng.randint(100000, 999999)}"
+
+
+def _goto_app(page):
+    page.goto(APP_URL, wait_until="domcontentloaded")
+    page.wait_for_timeout(2500)
+
+
 def _locator(page, spec):
     kind = spec[0]
     if kind == "testid":
@@ -66,20 +106,42 @@ def _locator(page, spec):
     return page.locator(spec[1])
 
 
-def _first_visible(page, specs):
+def _first_visible(page, specs, editable=False):
     # Upstream-strict semantics: a candidate wins only when exactly one
     # visible element matches it; ambiguous candidates fall through to the
-    # next (more specific) spec in the chain.
+    # next (more specific) spec in the chain. With editable=True only
+    # input/textarea/select/contenteditable elements qualify, so a label
+    # spec never wins a fill over the real control later in the chain.
     for spec in specs:
         try:
             loc = _locator(page, spec)
             visible_matches = []
             for i in range(min(loc.count(), 20)):
                 item = loc.nth(i)
-                if item.is_visible():
-                    visible_matches.append(item)
-                    if len(visible_matches) > 1:
-                        break
+                if not item.is_visible():
+                    continue
+                if editable:
+                    try:
+                        diag = str(item.evaluate(
+                            "e => e.tagName + '|' + (e.isContentEditable ? '1' : '0')"))
+                    except Exception:
+                        diag = "INPUT|"
+                    tag = diag.split("|")[0]
+                    if tag not in ("INPUT", "TEXTAREA", "SELECT") \
+                            and not diag.endswith("|1"):
+                        # Wrapper element (e.g. Mendix textbox <div>):
+                        # descend to its single editable descendant.
+                        try:
+                            sub = item.locator("input, textarea, select")
+                            if sub.count() == 1 and sub.first.is_visible():
+                                item = sub.first
+                            else:
+                                continue
+                        except Exception:
+                            continue
+                visible_matches.append(item)
+                if len(visible_matches) > 1:
+                    break
             if len(visible_matches) == 1:
                 return visible_matches[0]
         except Exception:
@@ -92,21 +154,321 @@ def _act_click(page, specs, desc, timeout=20):
     while time.monotonic() < deadline:
         loc = _first_visible(page, specs)
         if loc is not None:
-            loc.click(timeout=5000)
-            return
+            try:
+                loc.click(timeout=5000)
+                return
+            except Exception:
+                pass  # wrong element type/state: keep retrying to deadline
         page.wait_for_timeout(250)
+    try:
+        _dbg = page.evaluate("""() => {
+          const items = [...document.querySelectorAll('[role="menuitem"], [role="menu"] li a, nav a')]
+            .filter(e => e.offsetParent !== null).slice(0, 14)
+            .map(e => (e.innerText || '').trim().slice(0, 30)).join(' | ');
+          return 'url=' + location.href.slice(0, 70) + ' pw=' + !!document.querySelector("input[type='password']") + ' menu: ' + items;
+        }""")
+        print(f"click debug ({desc}): {_dbg[:900]}", flush=True)
+    except Exception:
+        pass
     raise TimeoutError(f"click target not found: {desc}")
 
 
 def _act_fill(page, specs, value, desc, timeout=20):
+    # Try every visible editable candidate (descending into wrapper
+    # elements to their first visible input): role/label specs often
+    # match several fields by substring ("เลขที่" inside
+    # "เลขที่บัตร..."), so exact-name matches are tried first.
+    def _candidates():
+        out = []
+        for _spec in specs:
+            try:
+                _loc = _locator(page, _spec)
+                for _i in range(min(_loc.count(), 10)):
+                    _item = _loc.nth(_i)
+                    if not _item.is_visible():
+                        continue
+                    _cand = None
+                    try:
+                        _diag = str(_item.evaluate(
+                            "e => e.tagName + '|' + (e.isContentEditable ? '1' : '0')"))
+                    except Exception:
+                        _diag = "INPUT|"
+                    _tag = _diag.split("|")[0]
+                    if _tag in ("INPUT", "TEXTAREA", "SELECT") or _diag.endswith("|1"):
+                        _cand = _item
+                    else:
+                        try:
+                            _sub = _item.locator("input, textarea, select")
+                            for _j in range(min(_sub.count(), 5)):
+                                if _sub.nth(_j).is_visible():
+                                    _cand = _sub.nth(_j)
+                                    break
+                        except Exception:
+                            _cand = None
+                    if _cand is not None:
+                        out.append((_spec, _cand))
+            except Exception:
+                continue
+        return out
+
+    def _name_matches(_item, _spec):
+        try:
+            if _spec[0] == "role" and len(_spec) > 2:
+                _want = str(_spec[2] or "")
+            elif _spec[0] in ("label", "text"):
+                _want = str(_spec[1] or "")
+            else:
+                return True
+            if not _want:
+                return True
+            _nm = str(_item.evaluate(
+                """e => {
+                  const lab = e.labels && e.labels[0] ? e.labels[0].innerText : '';
+                  return (e.getAttribute('aria-label') || lab || e.innerText || '').trim();
+                }""") or "")
+            return _nm.strip() == _want.strip()
+        except Exception:
+            return True
+
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        loc = _first_visible(page, specs)
-        if loc is not None:
-            loc.fill(value, timeout=5000)
-            return
+        _cands = _candidates()
+        for _exact_only in (True, False):
+            for _spec, _item in _cands:
+                if _exact_only and not _name_matches(_item, _spec):
+                    continue
+                try:
+                    _item.fill(value, timeout=3000)
+                    return
+                except Exception:
+                    continue
         page.wait_for_timeout(250)
     raise TimeoutError(f"fill target not found: {desc}")
+
+
+def _act_choose(page, specs, option, desc, timeout=20):
+    # Combobox/reference-selector choice. When a spec resolves to a
+    # label/select with an associated native <select>, ONLY the JS
+    # select path runs (retrying while options load — dependent
+    # dropdowns populate asynchronously): a click fallback racing it
+    # can hit same-named page text (e.g. a "Customer" menu item).
+    # Role/label specs often match BOTH the widget wrapper and the
+    # <select> (2 visible), so every visible candidate is tried with
+    # the JS path until one picks. Otherwise (custom combobox): open,
+    # type the option as a search query with real keystrokes so the
+    # list filters to it, then click the filtered option element.
+    def _js_click_exact(opt, in_list_only=False):
+        try:
+            return bool(page.evaluate(
+                """(args) => {
+                  const opt = args[0], listOnly = args[1];
+                  const all = [...document.querySelectorAll('*')]
+                    .filter(e => e.children.length === 0
+                      && (e.innerText || '').trim() === opt
+                      && e.offsetParent !== null);
+                  const inList = all.filter(e => e.closest('[role="listbox"]'));
+                  const pool = inList.length ? inList : (listOnly ? [] : all);
+                  const el = pool[pool.length - 1];
+                  if (!el) return false;
+                  el.scrollIntoView({block: 'center'});
+                  el.click();
+                  return true;
+                }""", [opt, bool(in_list_only)]))
+        except Exception:
+            return False
+
+    def _own_open(_loc):
+        try:
+            return bool(_loc.evaluate(
+                """e => {
+                  let node = e.closest('[class*="combobox"]') || e.parentElement;
+                  for (let k = 0; k < 5 && node; k++) {
+                    const lb = node.querySelector('[role="listbox"]');
+                    if (lb) return lb.offsetParent !== null && lb.children.length > 0;
+                    node = node.parentElement;
+                  }
+                  return false;
+                }"""))
+        except Exception:
+            return False
+
+    def _js_click_own(_loc, opt):
+        try:
+            return bool(_loc.evaluate(
+                """(e, opt) => {
+                  let node = e.closest('[class*="combobox"]') || e.parentElement;
+                  let lb = null;
+                  for (let k = 0; k < 5 && node; k++) {
+                    lb = node.querySelector('[role="listbox"]');
+                    if (lb) break;
+                    node = node.parentElement;
+                  }
+                  if (!lb) return false;
+                  const els = [...lb.querySelectorAll('*')]
+                    .filter(x => x.children.length === 0
+                      && (x.innerText || '').trim() === opt);
+                  const el = els[els.length - 1];
+                  if (!el) return false;
+                  el.scrollIntoView({block: 'center'});
+                  el.click();
+                  return true;
+                }""", opt))
+        except Exception:
+            return False
+
+    def _candidates():
+        out = []
+        for _spec in specs:
+            try:
+                _loc = _locator(page, _spec)
+                for _i in range(min(_loc.count(), 10)):
+                    _item = _loc.nth(_i)
+                    if _item.is_visible():
+                        out.append(_item)
+            except Exception:
+                continue
+        return out
+
+    _JS_SELECT = """(e, opt) => {
+      let s = e.tagName === 'SELECT' ? e : null;
+      if (!s) {
+        const id = e.getAttribute('for') || e.id || '';
+        const byFor = id ? document.getElementById(id) : null;
+        if (byFor && byFor.tagName === 'SELECT') s = byFor;
+      }
+      if (!s) {
+        const inner = e.querySelector ? e.querySelector('select') : null;
+        if (inner) s = inner;
+      }
+      if (!s || s.tagName !== 'SELECT') return 'noselect';
+      const opts = [...s.options];
+      const o = opt
+        ? opts.find(x => x.label.trim() === opt || x.text.trim() === opt || x.value === opt)
+        : opts.find(x => x.value !== '');
+      if (!o) return 'loading';
+      s.value = o.value;
+      s.dispatchEvent(new Event('input', {bubbles: true}));
+      s.dispatchEvent(new Event('change', {bubbles: true}));
+      return 'picked';
+    }"""
+
+    deadline = time.monotonic() + timeout
+    _typed = False
+    while time.monotonic() < deadline:
+        cands = _candidates()
+        any_loading = False
+        for loc in cands:
+            try:
+                res = loc.evaluate(_JS_SELECT, option)
+            except Exception:
+                res = "noselect"
+            if res == "picked":
+                return
+            if res == "loading":
+                any_loading = True
+        if any_loading:
+            page.wait_for_timeout(400)
+            continue
+        loc = cands[0] if cands else None
+        if loc is not None:
+            # Custom combobox (no associated native select). Open via
+            # the widget's own toggle button (found in the DOM, not by
+            # recorded downshift-N id) only when the list is closed;
+            # a preceding toggle click may already have it open.
+            if option and _js_click_own(loc, option):
+                return
+            if not _own_open(loc):
+                try:
+                    _tid = loc.evaluate(
+                        """e => {
+                          let node = e.closest('[class*="combobox"]') || e.parentElement;
+                          for (let k = 0; k < 5 && node; k++) {
+                            const t = node.querySelector('[id*="toggle-button"]');
+                            if (t) return t.id;
+                            node = node.parentElement;
+                          }
+                          return '';
+                        }""")
+                    if _tid:
+                        page.locator(f'[id="{_tid}"]').first.click(timeout=3000)
+                    else:
+                        loc.click(timeout=3000)
+                except Exception:
+                    pass
+                try:
+                    page.keyboard.press("ArrowDown")
+                except Exception:
+                    pass
+                page.wait_for_timeout(350)
+            if option and not _typed:
+                _typed = True
+                box = _first_visible(page, specs, editable=True)
+                if box is not None:
+                    try:
+                        try:
+                            box.press_sequentially(option, delay=30)
+                        except Exception:
+                            page.keyboard.type(option, delay=30)
+                        page.wait_for_timeout(600)
+                    except Exception:
+                        pass
+                    if _js_click_own(loc, option) or _js_click_exact(option):
+                        return
+            cand_list = []
+            if option:
+                cand_list.append(page.get_by_role("option", name=option))
+            cand_list.append(page.locator("[role='option'], li[role='option']"))
+            if option:
+                cand_list.append(page.get_by_text(option, exact=True))
+            for cand in cand_list:
+                try:
+                    for i in range(min(cand.count(), 60)):
+                        item = cand.nth(i)
+                        if item.is_visible():
+                            item.click(timeout=3000)
+                            return
+                except Exception:
+                    continue
+        page.wait_for_timeout(250)
+    try:
+        _dbg = page.evaluate("""(opt) => {
+          const sels = [...document.querySelectorAll('select')]
+            .filter(s => s.offsetParent !== null).slice(0, 12)
+            .map(s => s.id.slice(-45) + '|' + [...s.options].map(o => o.label).slice(0, 6).join(','))
+            .join(' ;; ');
+          const txt = [...document.querySelectorAll('*')]
+            .filter(e => e.children.length === 0 && (e.innerText || '').trim() === opt)
+            .slice(0, 5)
+            .map(e => e.tagName + '|' + (e.className || '').toString().slice(0, 40) + '|vis=' + (e.offsetParent !== null))
+            .join(' ;; ');
+          const opts = [...document.querySelectorAll('[role="option"], [role="listbox"] li')]
+            .filter(e => e.offsetParent !== null).slice(0, 8)
+            .map(e => (e.innerText || '').trim().slice(0, 30)).join(' | ');
+          return 'option-els: ' + txt + ' || role-options: ' + opts + ' || selects: ' + sels;
+        }""", option)
+        print(f"choose debug ({desc}) option={option!r}: {_dbg[:1500]}", flush=True)
+    except Exception:
+        pass
+    raise TimeoutError(f"choose target not found: {desc}")
+
+
+_REF_PATTERN = re.compile(r"\\b[A-Z]{1,4}\\d{5,}\\b")
+
+
+def _find_customer_ref(page):
+    try:
+        body = page.locator("body").inner_text(timeout=3000)
+    except Exception:
+        return ""
+    hits = _REF_PATTERN.findall(body or "")
+    return hits[0] if hits else ""
+
+
+def _act_click_ref(page, ref, fallback, desc, timeout=20):
+    target = ref or fallback
+    if not target:
+        raise TimeoutError(f"click ref target not found: {desc}")
+    return _act_click(page, [("text", target, True)], desc, timeout=timeout)
 
 
 def _act_logout_soft(page):
@@ -135,6 +497,37 @@ def _act_logout_soft(page):
         pass
 
 
+def _ensure_logged_in(page):
+    # Wait for the SPA to boot, then: already maker -> done; login form
+    # or another user -> reset via soft logout and sign in as maker
+    # using the login form's direct locators.
+    _user = os.environ.get("RW_MAKER_USER", "")
+    _pw = os.environ.get("RW_MAKER_PASSWORD", "")
+    for _ in range(180):
+        try:
+            _body = page.locator("body").inner_text(timeout=2000) or ""
+            if _user and _user in _body:
+                return
+            if page.locator("input[type='password']").first.is_visible():
+                break
+            if page.locator("[role='menuitem']").count() and len(_body) > 200:
+                break
+        except Exception:
+            pass
+        page.wait_for_timeout(500)
+    else:
+        return
+    try:
+        _act_logout_soft(page)
+        page.wait_for_selector("#usernameInput", state="visible", timeout=20000)
+        page.locator("#usernameInput").first.fill(_user, timeout=10000)
+        page.locator("input[type='password']").first.fill(_pw, timeout=10000)
+        page.locator("#loginButton").first.click(timeout=10000)
+        page.wait_for_timeout(2500)
+    except Exception:
+        pass
+
+
 def main():
     with sync_playwright() as pw:
         context = pw.chromium.launch_persistent_context(
@@ -142,6 +535,7 @@ def main():
             headless=os.environ.get("RW_TEST_HEADLESS") == "1",
             viewport={"width": 1280, "height": 900})
         page = context.pages[0] if context.pages else context.new_page()
+        _customer_ref = ""
         try:
 {actions}
             print("CODEGEN OK")
@@ -159,6 +553,17 @@ def _is_generated_id(value) -> bool:
     return bool(_GENERATED_ID_RE.search(v) or re.fullmatch(r"[0-9a-fA-F-]{36}", v))
 
 
+def _collapse_repeat(s) -> str:
+    # Collector label joins can duplicate a name verbatim
+    # ("สัญชาติ สัญชาติ"); role/label specs built from it never match.
+    t = str(s or "").strip()
+    if len(t) >= 3 and len(t) % 2 == 1:
+        h = len(t) // 2
+        if t[h] == " " and t[:h] == t[h + 1:]:
+            return t[:h]
+    return t
+
+
 def _specs_for(sel, is_input=False):
     specs = []
 
@@ -172,14 +577,21 @@ def _specs_for(sel, is_input=False):
     # uniqueness-verified by collector.js) always leads the chain.
     best = sel.get("best") if isinstance(sel.get("best"), dict) else None
     if best and isinstance(best.get("spec"), (list, tuple)) and best["spec"]:
-        add(tuple(x if isinstance(x, bool) else str(x) for x in best["spec"]))
+        _bs = tuple(x if isinstance(x, bool) else str(x) for x in best["spec"])
+        if _bs and _bs[0] in ("role", "label", "text") and len(_bs) > 1 \
+                and isinstance(_bs[1], str):
+            _bs = (_bs[0], _collapse_repeat(_bs[1])) + _bs[2:]
+            if len(_bs) > 2 and _bs[0] == "role" and isinstance(_bs[2], str):
+                _bs = (_bs[0], _bs[1], _collapse_repeat(_bs[2])) + _bs[3:]
+        add(_bs)
     if sel.get("testId"):
         add(("testid", str(sel["testId"])))
     role = str(sel.get("role") or "")
-    name = str(sel.get("ariaLabel") or sel.get("label") or sel.get("text") or "").strip()[:80]
+    name = _collapse_repeat(
+        str(sel.get("ariaLabel") or sel.get("label") or sel.get("text") or ""))[:80]
     if role and name:
         add(("role", role, name))
-    label = str(sel.get("label") or "").strip()
+    label = _collapse_repeat(str(sel.get("label") or ""))
     if label:
         add(("label", label))
     text = str(sel.get("text") or "").strip()
@@ -224,29 +636,203 @@ def _fill_expr(sel, inp):
     blob = " ".join(str(sel.get(k) or "") for k in
                     ("label", "name", "id", "ariaLabel", "placeholder")).lower()
     ftype = str(sel.get("type") or inp.get("field_type") or "").lower()
+    value = inp.get("value")
     if ftype == "password" or "password" in blob or "รหัสผ่าน" in blob:
         return 'os.environ.get("RW_MAKER_PASSWORD", "")'
-    value = inp.get("value")
-    if isinstance(value, str) and value:
-        if re.fullmatch(r"\d{13}", value):
-            return "_fresh_thai_id(_rng)"
-        if _EMAIL_RE.match(value):
-            return "_fresh_email(_rng)"
-        if re.fullmatch(r"0\d{9}", value):
-            return "_fresh_phone(_rng)"
-        if re.fullmatch(r"\d{5}", value) and (
-                "post" in blob or "zip" in blob or "ไปรษณีย์" in blob):
-            return "_fresh_postcode(_rng)"
-        return repr(value)
-    if any(k in blob for k in ("thai", "passport", "national", "เลขบัตร", "บัตรประชาชน")):
+    if "username" in blob or "user name" in blob or "ชื่อผู้ใช้" in blob:
+        # Login identity fields: recorded value verbatim, else the
+        # maker env fallback — never a fresh person name.
+        return repr(value) if isinstance(value, str) and value \
+            else 'os.environ.get("RW_MAKER_USER", "")'
+    # Combobox search boxes are handled by the choose transform; typing a
+    # semantic fresh value (e.g. a name) into them would filter options
+    # away, so keep only a recorded verbatim search text here.
+    if str(sel.get("role") or "") == "combobox":
+        return repr(value) if isinstance(value, str) and value else '""'
+    english = "อังกฤษ" in blob or "english" in blob
+    # Semantic fresh-data patterns win over any recorded value: replaying
+    # the same person/id/date twice collides with uniques on the target.
+    if any(k in blob for k in ("เลขบัตร", "เลขที่บัตร", "บัตรประชาชน", "thai id",
+                               "passport", "national")) \
+            or (isinstance(value, str) and re.fullmatch(r"\d{13}", value)):
         return "_fresh_thai_id(_rng)"
-    if "phone" in blob or "โทร" in blob:
+    if "phone" in blob or "โทร" in blob or (
+            isinstance(value, str) and re.fullmatch(r"0\d{9}", value)):
         return "_fresh_phone(_rng)"
-    if "email" in blob or "อีเมล" in blob:
+    if "email" in blob or "อีเมล" in blob or (
+            isinstance(value, str) and _EMAIL_RE.match(value)):
         return "_fresh_email(_rng)"
     if "postcode" in blob or "ไปรษณีย์" in blob or "zip" in blob:
         return "_fresh_postcode(_rng)"
-    return '""'
+    if "เกิด" in blob or "birth" in blob:
+        return "_fresh_birth_date(_rng)"
+    if "ออกบัตร" in blob or "issue" in blob:
+        return "_fresh_issue_date(_rng)"
+    if "หมดอายุ" in blob or "expir" in blob:
+        return "_fresh_expiry_date(_rng)"
+    if "วันที่" in blob or "date" in blob:
+        return "_fresh_date(_rng)"
+    if "นามสกุล" in blob or "surname" in blob or "last name" in blob:
+        return f"_fresh_last_name(_rng, {english})"
+    if "ชื่อกลาง" in blob or "middle" in blob:
+        return f"_fresh_first_name(_rng, {english})"
+    if "ชื่อ" in blob or "first" in blob or "name" in blob:
+        return f"_fresh_first_name(_rng, {english})"
+    if isinstance(value, str) and value:
+        return repr(value)
+    # Masked/unknown text field: deterministic fresh text, never "".
+    return "_fresh_text(_rng)"
+
+
+def _first_line_option(text) -> str:
+    for ln in str(text or "").splitlines():
+        v = ln.strip()
+        if v:
+            return v[:80]
+    return ""
+
+
+def _option_text_of_click(sel) -> str:
+    if not isinstance(sel, dict):
+        return ""
+    for key in ("text", "ariaLabel", "label"):
+        v = str(sel.get(key) or "").strip()
+        if v and len(v) <= 60 and "\n" not in v:
+            return v
+    best = sel.get("best") if isinstance(sel.get("best"), dict) else None
+    spec = best.get("spec") if best else None
+    if isinstance(spec, (list, tuple)) and spec and spec[0] in ("text", "role", "label"):
+        v = str(spec[-1] or "").strip()
+        if v and len(v) <= 60:
+            return v
+    return ""
+
+
+def _combobox_transform(deduped):
+    # ("choose", specs, option, desc, sel): native-select fills take the
+    # first option line as the recorded choice; combobox search fills
+    # followed by an option click within 2 actions collapse into one
+    # choose (the option click is consumed, not re-emitted).
+    # Toggle-button clicks right before a fill/choose are dropped:
+    # downshift-N ids are runtime counters that shift between sessions
+    # (a stale toggle opens the WRONG list and blocks the form), and
+    # _act_choose opens the list via the widget's own toggle instead.
+    deduped = [
+        act for _i, act in enumerate(deduped)
+        if not (
+            act[0] == "click"
+            and any(s and s[0] == "css" and "toggle-button" in str(s[1])
+                    for s in act[1] if len(s) > 1)
+            and _i + 1 < len(deduped)
+            and deduped[_i + 1][0] in ("fill", "choose")
+        )
+    ]
+    out = []
+    i = 0
+    while i < len(deduped):
+        act = deduped[i]
+        if act[0] == "fill":
+            sel = act[-1] if isinstance(act[-1], dict) else {}
+            role = str(sel.get("role") or "")
+            tag = str(sel.get("tag") or "")
+            if tag == "select":
+                opt = _first_line_option(sel.get("text"))
+                if opt:
+                    out.append(("choose", act[1], opt, act[3], sel))
+                    i += 1
+                    continue
+            elif role == "combobox" and tag == "input":
+                # Typed search text (captured verbatim for comboboxes)
+                # is the recorded option query when the user confirmed
+                # with Enter/Tab and no option click was recorded.
+                fill_opt = ""
+                try:
+                    import ast as _ast
+                    _v = _ast.literal_eval(act[2]) if act[2].startswith(("'", '"')) else ""
+                    if isinstance(_v, str):
+                        fill_opt = _v
+                except Exception:
+                    fill_opt = ""
+                consumed = None
+                opt = ""
+                for j in (i + 1, i + 2):
+                    if j >= len(deduped):
+                        break
+                    nxt = deduped[j]
+                    if nxt[0] == "key" and nxt[1] in ("Enter", "Tab"):
+                        opt = fill_opt
+                        consumed = j
+                        break
+                    if nxt[0] != "click":
+                        continue
+                    osel = nxt[-1] if isinstance(nxt[-1], dict) else {}
+                    if "toggle-button" in str(osel.get("css") or ""):
+                        continue
+                    if str(osel.get("tag") or "") == "button":
+                        continue  # Save/Submit/etc are actions, not options
+                    opt = _option_text_of_click(osel)
+                    if opt and opt.lower() not in (
+                            "save", "submit", "ok", "cancel", "next", "back",
+                            "search", "ตกลง", "บันทึก", "ยกเลิก"):
+                        consumed = j
+                        break
+                if consumed is not None:
+                    out.append(("choose", act[1], opt, act[3], sel))
+                    i = consumed + 1
+                    continue
+                # No recorded option click or Enter: replay the typed
+                # search as the choose query ("" = first real option).
+                out.append(("choose", act[1], fill_opt, act[3], sel))
+                i += 1
+                continue
+        out.append(act)
+        i += 1
+    return out
+
+
+def _snapshot_displayed_value(bundle_dir, sel) -> str:
+    # Later snapshots re-render Mendix widgets as static text showing the
+    # actually-chosen value (the recorded select's option list alone
+    # cannot tell which option was picked). Match by widget base id
+    # (generated suffixes differ between renderings).
+    if not isinstance(sel, dict):
+        return ""
+    base = re.sub(r"_[A-Za-z]{2,5}_\d+$", "", str(sel.get("id") or ""))
+    if not base:
+        return ""
+    label = str(sel.get("label") or "")
+    dom = Path(bundle_dir) / "dom"
+    if not dom.is_dir():
+        return ""
+    for snap in sorted(dom.glob("*.html")):
+        try:
+            text = snap.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+        # Anchor on this widget's own label element immediately followed
+        # by its compound-control static display — a loose window search
+        # would steal the NEXT widget's displayed value.
+        pat = (rf"{re.escape(base)}[A-Za-z0-9_]*-label\">[^<]*</label>\s*"
+               rf"<div class=\"mx-compound-control\"[^>]*>\s*"
+               rf"<div class=\"form-control-static\">([^<]+)<")
+        dm = re.search(pat, text)
+        if dm and dm.group(1).strip():
+            if label and label not in text[max(0, dm.start() - 200): dm.start() + 150]:
+                continue
+            return dm.group(1).strip()[:80]
+    return ""
+
+
+def _refine_choose_options(deduped, bundle_dir):
+    out = []
+    for act in deduped:
+        if act[0] == "choose":
+            sel = act[-1] if isinstance(act[-1], dict) else {}
+            disp = _snapshot_displayed_value(bundle_dir, sel)
+            if disp:
+                act = (act[0], act[1], disp, act[3], act[4])
+        out.append(act)
+    return out
 
 
 def _build_actions(events):
@@ -270,15 +856,25 @@ def _build_actions(events):
             actions.append(("goto", url))
             current_url = url
         elif etype == "click":
-            specs = _specs_for(ev.get("selector") or {})
+            sel = dict(ev.get("selector") or {})
+            if ev.get("t_offset_ms") is not None:
+                sel["_t_offset_ms"] = ev.get("t_offset_ms")
+            specs = _specs_for(sel)
             if specs:
-                actions.append(("click", specs, _desc(ev.get("selector") or {})))
+                actions.append(("click", specs, _desc(sel), sel))
         elif etype == "input":
-            sel = ev.get("selector") or {}
+            sel = dict(ev.get("selector") or {})
+            if ev.get("t_offset_ms") is not None:
+                sel["_t_offset_ms"] = ev.get("t_offset_ms")
             specs = _specs_for(sel, is_input=True)
             if specs:
                 actions.append(("fill", specs, _fill_expr(sel, ev.get("input") or {}),
-                                _desc(sel)))
+                                _desc(sel), sel))
+        elif etype == "key":
+            _ksel = dict(ev.get("selector") or {})
+            if ev.get("t_offset_ms") is not None:
+                _ksel["_t_offset_ms"] = ev.get("t_offset_ms")
+            actions.append(("key", str(ev.get("key") or ""), _ksel))
         # submit/scroll and anything else: covered by the surrounding clicks
     deduped = []
     for act in actions:
@@ -287,7 +883,7 @@ def _build_actions(events):
             deduped[-1] = act
         else:
             deduped.append(act)
-    return deduped, first_url
+    return _combobox_transform(deduped), first_url
 
 
 def generate_codegen_script(bundle_dir) -> str:
@@ -309,6 +905,7 @@ def generate_codegen_script(bundle_dir) -> str:
         if isinstance(ev, dict):
             events.append(ev)
     deduped, first_url = _build_actions(events)
+    deduped = _refine_choose_options(deduped, bundle_dir)
     if len(deduped) < _MIN_ACTIONS:
         return ""
     # Login prelude: fills before the first click (and clicks up to a
@@ -326,9 +923,14 @@ def generate_codegen_script(bundle_dir) -> str:
         (i for i, a in enumerate(deduped) if a[0] == "click"), len(deduped))
 
     def _is_soft(idx, act):
-        if act[0] == "fill" and idx < first_click_idx:
+        if act[0] in ("fill", "choose") and idx < first_click_idx:
             return True
-        return login_idx is not None and idx <= login_idx and act[0] in ("click", "fill")
+        # Everything before the first password fill (the checker login)
+        # is the maker section: keep it soft so one widget failure
+        # cannot kill the whole run before submit is even attempted.
+        if _pw_idxs and idx < _pw_idxs[0] and act[0] in ("click", "fill", "choose"):
+            return True
+        return login_idx is not None and idx <= login_idx and act[0] in ("click", "fill", "choose")
 
     # Password fills (anywhere in the flow, e.g. checker login after a
     # logout) are soft too, together with the username fill right before
@@ -337,33 +939,109 @@ def generate_codegen_script(bundle_dir) -> str:
     for _i, _a in enumerate(deduped):
         if _a[0] == "fill" and "RW_MAKER_PASSWORD" in _a[2]:
             _soft_pw.add(_i)
-            if _i > 0 and deduped[_i - 1][0] == "fill":
-                _soft_pw.add(_i - 1)
-            if _i + 1 < len(deduped) and deduped[_i + 1][0] == "fill":
-                _soft_pw.add(_i + 1)
+            # login cluster neighbours (username click/fill, sign-in
+            # click) are soft too: the form may be absent when a prior
+            # logout/switch did not land on the login page. Clicks only
+            # count when they target the login form itself — a nearby
+            # menu click must stay hard so it waits for the app to boot.
+            for _j in (_i - 3, _i - 2, _i - 1, _i + 1, _i + 2, _i + 3):
+                if not (0 <= _j < len(deduped)):
+                    continue
+                _na = deduped[_j]
+                if _na[0] not in ("click", "fill", "choose"):
+                    continue
+                if _na[0] == "click" and not re.search(
+                        r"username|password|login|sign in|user name",
+                        repr(_na[1]) + str(_na[2]), re.I):
+                    continue
+                _soft_pw.add(_j)
+
+    def _recorded_ref(act):
+        # A text/role spec that is exactly a generated reference token
+        # (e.g. a customer number captured during the recorded run): the
+        # rerun must target the NEW entity's ref, captured live after
+        # submit, not this literal from the recording.
+        for spec in act[1] if len(act) > 1 else []:
+            if not spec:
+                continue
+            cand = ""
+            if spec[0] == "text" and len(spec) > 1:
+                cand = str(spec[1] or "")
+            elif spec[0] == "role" and len(spec) > 2:
+                cand = str(spec[2] or "")
+            if cand and re.fullmatch(r"[A-Za-z]{1,4}\d{5,}", cand):
+                return cand
+        return ""
+
+    def _is_submit_click(act):
+        return act[0] == "click" and bool(re.search(
+            r"(?i)sent for approval|submit|ส่งขออนุมัติ|ส่ง.*อนุมัติ", repr(act[1])))
 
     body_lines = []
+    _pw_idxs = [i for i, a in enumerate(deduped)
+                 if a[0] == "fill" and "RW_MAKER_PASSWORD" in a[2]]
+    _first_content_click = next(
+        (i for i, a in enumerate(deduped)
+         if a[0] == "click" and not re.search(
+             r"(?i)sign in|log in|เข้าสู่ระบบ", repr(a[1]) + a[2])),
+        len(deduped))
+    if not _pw_idxs or min(_pw_idxs) > _first_content_click:
+        # Recording started already-authenticated: emit a soft env-based
+        # login prelude so the script also works from a logged-out
+        # profile (each step is skipped when its form is absent).
+        body_lines += [
+            "            _goto_app(page)",
+            "            _ensure_logged_in(page)",
+        ]
+    def _is_toggle_click(act):
+        return act[0] == "click" and any(
+            s and s[0] == "css" and "toggle-button" in str(s[1])
+            for s in act[1] if len(s) > 1)
+
+    _ref_captured = False
     for idx, act in enumerate(deduped):
-        soft = _is_soft(idx, act) or idx in _soft_pw
+        # Toggle clicks open combobox lists but their downshift-N ids
+        # are runtime counters: always soft so a shifted id skips
+        # instead of killing the run.
+        soft = _is_soft(idx, act) or idx in _soft_pw or _is_toggle_click(act)
         indent = "                " if soft else "            "
+        ref = _recorded_ref(act) if act[0] == "click" else ""
+        if ref and not soft and not _ref_captured:
+            body_lines.append(
+                "            _customer_ref = _find_customer_ref(page) or _customer_ref")
+            _ref_captured = True
         if act[0] == "fill" and "RW_MAKER_PASSWORD" in act[2]:
             body_lines.append("            _act_logout_soft(page)")
         if soft:
             body_lines.append("            try:")
         if act[0] == "goto":
             body_lines.append(f"            page.goto({act[1]!r}, wait_until=\"domcontentloaded\")")
-            body_lines.append("            page.wait_for_timeout(800)")
+            body_lines.append("            page.wait_for_timeout(2500)")
+        elif act[0] == "click" and ref:
+            _to = ", timeout=6" if soft else ""
+            body_lines.append(
+                f"{indent}_act_click_ref(page, _customer_ref, {ref!r}, {act[2]!r}{_to})")
         elif act[0] == "click":
             _to = ", timeout=6" if soft else ""
             body_lines.append(f"{indent}_act_click(page, {act[1]!r}, {act[2]!r}{_to})")
         elif act[0] == "fill":
             _todo = "  # TODO: recorded value was masked; fill via env if needed" \
                 if act[2] == '""' else ""
-            _to = ", timeout=6" if soft else ""
+            _cred = "RW_MAKER_USER" in act[2] or "RW_MAKER_PASSWORD" in act[2]
+            _to = ", timeout=15" if (soft and _cred) else (", timeout=6" if soft else "")
             body_lines.append(f"{indent}_act_fill(page, {act[1]!r}, {act[2]}, {act[3]!r}{_to}){_todo}")
+        elif act[0] == "choose":
+            _to = ", timeout=6" if soft else ""
+            body_lines.append(f"{indent}_act_choose(page, {act[1]!r}, {act[2]!r}, {act[3]!r}{_to})")
+        elif act[0] == "key":
+            body_lines.append(f"{indent}page.keyboard.press({act[1]!r})")
         if soft:
             body_lines.append("            except TimeoutError:")
             body_lines.append("                pass")
+        if _is_submit_click(act):
+            body_lines.append(
+                "            _customer_ref = _find_customer_ref(page) or _customer_ref")
+            _ref_captured = True
     header = _HEADER.replace("__APP_URL_REPR__", repr(first_url))
     return header.replace("{actions}", "\n".join(body_lines))
 
@@ -625,17 +1303,168 @@ def _spec_count(snap, spec):
     return 0
 
 
-def offline_locator_report(bundle_dir) -> dict:
-    """L0 verification: every generated action's locator chain must resolve
-    against the DOM snapshot recorded at that point in the flow. No browser
-    and no network involved."""
-    bundle_dir = Path(bundle_dir)
-    clicks_path = bundle_dir / "clicks.jsonl"
-    dom_dir = bundle_dir / "dom"
-    snapshots = sorted(dom_dir.glob("*.html")) if dom_dir.is_dir() else []
-    if not clicks_path.is_file() or not snapshots:
-        return {"available": False, "verified": False, "actions": [],
-                "snapshot_count": len(snapshots)}
+def _script_actions(script_path):
+    # (kind, specs, desc, lineno, end_lineno) items parsed from a generated
+    # script's main() in source order; goto advances the snapshot pointer.
+    import ast as _ast
+    try:
+        tree = _ast.parse(Path(script_path).read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return []
+    main_fn = next((n for n in tree.body
+                    if isinstance(n, _ast.FunctionDef) and n.name == "main"), None)
+    if main_fn is None:
+        return []
+    calls = []
+
+    def _collect(node):
+        for child in _ast.iter_child_nodes(node):
+            if isinstance(child, _ast.Call):
+                fname = ""
+                if isinstance(child.func, _ast.Name):
+                    fname = child.func.id
+                elif isinstance(child.func, _ast.Attribute):
+                    fname = child.func.attr
+                if fname in ("_act_click", "_act_fill", "_act_choose",
+                             "_act_click_ref", "goto"):
+                    calls.append((fname, child))
+            _collect(child)
+
+    _collect(main_fn)
+    items = []
+    for fname, node in calls:
+        if fname == "goto":
+            try:
+                url = _ast.literal_eval(node.args[0]) if node.args else ""
+            except Exception:
+                url = ""
+            items.append({"kind": "goto", "specs": [], "desc": str(url),
+                          "lineno": node.lineno, "end_lineno": node.end_lineno})
+            continue
+        if fname == "_act_click_ref":
+            # (page, _customer_ref, fallback_literal, desc): evaluate the
+            # recorded fallback ref against snapshots for L0 purposes.
+            try:
+                _fb = str(_ast.literal_eval(node.args[2]))
+                _d = str(_ast.literal_eval(node.args[3]))
+            except Exception:
+                continue
+            items.append({"kind": "click", "specs": [("text", _fb, True)],
+                          "desc": _d, "lineno": node.lineno,
+                          "end_lineno": node.end_lineno})
+            continue
+        try:
+            specs = [tuple(s) for s in _ast.literal_eval(node.args[1])]
+        except Exception:
+            continue
+        desc = ""
+        try:
+            desc = str(_ast.literal_eval(node.args[2 if fname == "_act_click" else 3]))
+        except Exception:
+            pass
+        items.append({"kind": {"_act_click": "click", "_act_fill": "fill",
+                               "_act_choose": "choose"}.get(fname, "fill"),
+                      "specs": specs, "desc": desc,
+                      "lineno": node.lineno, "end_lineno": node.end_lineno})
+    # Drop the env-login prelude (actions before the first goto): those
+    # helpers are emitted by the generator, not recorded bundle actions,
+    # so L0/heal alignment must not count them.
+    for _i, _it in enumerate(items):
+        if _it["kind"] == "goto":
+            return items[_i:]
+    return items
+
+
+def _css_path_for(el, snap):
+    chain = []
+    cur = el
+    while cur is not None and cur.tag not in ("[document]", "html"):
+        chain.append(cur)
+        cur = cur.parent
+    chain.reverse()
+    start = 0
+    for i, n in enumerate(chain):
+        if n.attrs.get("id") and not _is_generated_id(n.attrs["id"]):
+            start = i
+            break
+    parts = []
+    for i in range(start, len(chain)):
+        n = chain[i]
+        if i == start and n.attrs.get("id") and not _is_generated_id(n.attrs["id"]):
+            parts.append("#" + n.attrs["id"])
+            continue
+        seg = n.tag
+        parent = n.parent
+        if parent is not None:
+            sibs = [c for c in parent.children if c.tag == n.tag]
+            if len(sibs) > 1:
+                seg += f":nth-of-type({sibs.index(n) + 1})"
+        parts.append(seg)
+    return " > ".join(parts)
+
+
+def _snapshot_element_specs(el, snap):
+    specs = []
+
+    def add(spec):
+        if spec not in specs:
+            specs.append(spec)
+
+    role = _role_of(el)
+    name = _accessible_name(el, snap)
+    if role and name:
+        add(("role", role, name))
+    label = _label_text_of(el, snap)
+    if label:
+        add(("label", label))
+    text = _norm(_inner_text(el))
+    if text and len(text) <= 80:
+        add(("text", text, True))
+    el_id = el.attrs.get("id") or ""
+    if el_id and not _is_generated_id(el_id):
+        add(("css", f"#{el_id}"))
+    path = _css_path_for(el, snap)
+    if path:
+        add(("css", path))
+    return specs
+
+
+def _find_candidates(snap, sel):
+    if not isinstance(sel, dict):
+        return []
+    text = str(sel.get("text") or "").strip()
+    label = str(sel.get("label") or "").strip()
+    aria = str(sel.get("ariaLabel") or "").strip()
+    want_name = aria or label or text
+    out = []
+    if want_name:
+        out = [n for n in snap.nodes if _accessible_name(n, snap) == want_name]
+    if not out and label:
+        for lab in snap.nodes:
+            if lab.tag == "label" and _norm(_inner_text(lab)) == label:
+                ctrl = None
+                f = lab.attrs.get("for")
+                if f and f in snap.by_id:
+                    ctrl = snap.by_id[f]
+                else:
+                    ctrl = next((d for d in _walk(lab)
+                                 if d.tag in ("input", "select", "textarea", "button")), None)
+                if ctrl is not None and ctrl not in out:
+                    out.append(ctrl)
+    if not out and text:
+        els = [n for n in snap.nodes if _norm(_inner_text(n)) == text]
+        out = [e for e in els if not any(o is not e and _contains(e, o) for o in els)] or els
+    if not out and sel.get("id"):
+        el = snap.by_id.get(str(sel["id"]))
+        if el is not None:
+            out = [el]
+    return out
+
+
+def _load_events(bundle_dir):
+    clicks_path = Path(bundle_dir) / "clicks.jsonl"
+    if not clicks_path.is_file():
+        return []
     events = []
     try:
         for ln in clicks_path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -648,10 +1477,35 @@ def offline_locator_report(bundle_dir) -> dict:
             if isinstance(ev, dict):
                 events.append(ev)
     except Exception:
-        return {"available": False, "verified": False, "actions": [],
-                "snapshot_count": len(snapshots)}
-    deduped, _first = _build_actions(events)
-    parsed: dict = {}
+        return []
+    return events
+
+
+def _snapshots_for(bundle_dir):
+    dom_dir = Path(bundle_dir) / "dom"
+    return sorted(dom_dir.glob("*.html")) if dom_dir.is_dir() else []
+
+
+def _snapshot_index(bundle_dir):
+    idx_path = Path(bundle_dir) / "dom" / "index.jsonl"
+    if not idx_path.is_file():
+        return []
+    rows = []
+    try:
+        for ln in idx_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if ln.strip():
+                try:
+                    rows.append(json.loads(ln))
+                except Exception:
+                    continue
+    except Exception:
+        return []
+    return rows
+
+
+def _make_snapshot_loader(snapshots, index_rows=None):
+    parsed = {}
+    by_name = {p.name: p for p in snapshots}
 
     def _snap(idx):
         path = snapshots[idx]
@@ -661,20 +1515,178 @@ def offline_locator_report(bundle_dir) -> dict:
             parsed[path] = _Snapshot(builder.root)
         return parsed[path]
 
+    def _index_at_ms(t_ms, fallback_idx):
+        best_idx = None
+        best_t = -1
+        for row in index_rows or []:
+            path = by_name.get(str(row.get("file") or ""))
+            if path is None:
+                continue
+            try:
+                rt = int(row.get("t_offset_ms") or 0)
+            except Exception:
+                continue
+            if rt <= int(t_ms) and rt >= best_t:
+                best_t = rt
+                best_idx = snapshots.index(path)
+        return best_idx if best_idx is not None else fallback_idx
+
+    def _at_ms(t_ms, fallback_idx):
+        return _snap(_index_at_ms(t_ms, fallback_idx))
+
+    _snap.at_ms = _at_ms
+    _snap.index_at_ms = _index_at_ms
+    return _snap
+
+
+def offline_locator_report(bundle_dir, script_path=None) -> dict:
+    # L0 verification: every action's locator chain must resolve against
+    # the DOM snapshot recorded at that point in the flow. With
+    # script_path, the generated script's own specs are evaluated instead
+    # of the bundle's. No browser and no network involved.
+    snapshots = _snapshots_for(bundle_dir)
+    empty = {"available": False, "verified": False, "actions": [],
+             "snapshot_count": len(snapshots)}
+    if not snapshots:
+        return empty
+    if script_path:
+        items = _script_actions(script_path)
+        if not items:
+            return empty
+    else:
+        events = _load_events(bundle_dir)
+        if not events:
+            return empty
+        deduped, _first = _build_actions(events)
+        items = []
+        for act in deduped:
+            if act[0] == "goto":
+                items.append({"kind": "goto", "specs": [], "desc": act[1]})
+            elif act[0] == "click":
+                items.append({"kind": "click", "specs": act[1], "desc": act[2],
+                              "t_ms": act[3].get("_t_offset_ms")
+                              if isinstance(act[3], dict) else None})
+            elif act[0] == "key":
+                continue  # keyboard confirmation: no locator to ground
+            else:
+                # fill and choose share (kind, specs, value/option, desc, sel)
+                items.append({"kind": act[0], "specs": act[1], "desc": act[3],
+                              "t_ms": act[4].get("_t_offset_ms")
+                              if len(act) > 4 and isinstance(act[4], dict) else None})
+    _snap = _make_snapshot_loader(snapshots, _snapshot_index(bundle_dir))
     pointer = -1
     results = []
-    for act in deduped:
-        if act[0] == "goto":
+    for it in items:
+        if it["kind"] == "goto":
             pointer = min(pointer + 1, len(snapshots) - 1)
             continue
-        snap = _snap(max(pointer, 0))
-        specs = act[1]
-        counts = [_spec_count(snap, s) for s in specs]
-        desc = act[2] if act[0] == "click" else act[3]
-        results.append({"desc": desc,
+        snap = (_snap.at_ms(it["t_ms"], max(pointer, 0))
+                if it.get("t_ms") is not None else _snap(max(pointer, 0)))
+        counts = [_spec_count(snap, s) for s in it["specs"]]
+        results.append({"desc": it["desc"],
                         "grounded": any(c >= 1 for c in counts),
                         "unique": any(c == 1 for c in counts),
                         "counts": counts})
     verified = bool(results) and all(r["grounded"] for r in results)
     return {"available": True, "verified": verified, "actions": results,
             "snapshot_count": len(snapshots)}
+
+
+def _rewrite_specs_line(lines, item, new_specs):
+    if item.get("end_lineno") != item.get("lineno"):
+        return False
+    idx = int(item["lineno"]) - 1
+    if not (0 <= idx < len(lines)):
+        return False
+    line = lines[idx]
+    m = re.search(r"_act_(?:click|fill|choose)\(page,\s*\[", line)
+    if not m:
+        return False
+    start = m.end() - 1
+    depth = 0
+    in_s = None
+    esc = False
+    end = None
+    for i in range(start, len(line)):
+        ch = line[i]
+        if in_s:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == in_s:
+                in_s = None
+            continue
+        if ch in ("'", '"'):
+            in_s = ch
+        elif ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                end = i
+                break
+    if end is None:
+        return False
+    lines[idx] = line[:start] + repr(new_specs) + line[end + 1:]
+    return True
+
+
+def heal_script(bundle_dir, script_path):
+    # Deterministically repair ungrounded locator specs in a generated
+    # script from the recorded DOM snapshots (Healenium-lite: no LLM, no
+    # browser). Reorders specs so unique ones lead, and rewrites specs for
+    # actions that do not resolve at all from the element the recording
+    # actually targeted (matched by accessible name/label/text/id).
+    bundle_dir = Path(bundle_dir)
+    script_path = Path(script_path)
+    if not script_path.is_file():
+        return False, "script missing"
+    snapshots = _snapshots_for(bundle_dir)
+    events = _load_events(bundle_dir)
+    if not snapshots or not events:
+        return False, "no snapshots/clicks in bundle"
+    deduped, _first = _build_actions(events)
+    bundle_acts = [a for a in deduped if a[0] in ("click", "fill", "choose")]
+    script_items = _script_actions(script_path)
+    script_acts = [it for it in script_items if it["kind"] in ("click", "fill", "choose")]
+    if len(script_acts) != len(bundle_acts):
+        return False, f"alignment mismatch script={len(script_acts)} bundle={len(bundle_acts)}"
+    lines = script_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    _snap = _make_snapshot_loader(snapshots, _snapshot_index(bundle_dir))
+    pointer = -1
+    b_idx = 0
+    changed = False
+    healed = 0
+    for it in script_items:
+        if it["kind"] == "goto":
+            pointer = min(pointer + 1, len(snapshots) - 1)
+            continue
+        b_act = bundle_acts[b_idx]
+        b_idx += 1
+        _bsel = b_act[-1] if isinstance(b_act[-1], dict) else {}
+        _t_ms = _bsel.get("_t_offset_ms")
+        _start_idx = (_snap.index_at_ms(_t_ms, max(pointer, 0))
+                      if _t_ms is not None else max(pointer, 0))
+        snap = _snap(_start_idx)
+        counts = [_spec_count(snap, s) for s in it["specs"]]
+        if any(c >= 1 for c in counts):
+            order = sorted(range(len(it["specs"])),
+                           key=lambda i: (0 if counts[i] == 1 else 1, counts[i]))
+            reordered = [it["specs"][i] for i in order]
+            if reordered != it["specs"] and _rewrite_specs_line(lines, it, reordered):
+                changed = True
+            continue
+        sel = b_act[-1] if isinstance(b_act[-1], dict) else {}
+        new_specs = None
+        for si in range(_start_idx, len(snapshots)):
+            cand = _find_candidates(_snap(si), sel)
+            if cand:
+                new_specs = _snapshot_element_specs(cand[0], _snap(si))
+                break
+        if new_specs and _rewrite_specs_line(lines, it, new_specs):
+            changed = True
+            healed += 1
+    if changed:
+        script_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return changed, (f"healed {healed} action(s)" if healed else "reordered only")

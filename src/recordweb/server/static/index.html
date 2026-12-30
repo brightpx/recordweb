@@ -126,7 +126,7 @@
         <div class="pipe-link"></div>
         <button type="button" class="pipe-node" data-stage="verify" title="ดูรายละเอียดขั้นยืนยันสคริปต์"><span class="pipe-dot"></span><span class="pipe-label">ยืนยันสคริปต์</span></button>
         <div class="pipe-link"></div>
-        <button type="button" class="pipe-node" data-stage="repair" title="ดูรายละเอียดขั้นซ่อมอัตโนมัติ"><span class="pipe-dot"></span><span class="pipe-label">ซ่อมอัตโนมัติ</span></button>
+        <button type="button" class="pipe-node" data-stage="repair" title="ดูรายละเอียดขั้นซ่อม locator ออฟไลน์ (ไม่ใช้ AI และไม่รันสดซ้ำ)"><span class="pipe-dot"></span><span class="pipe-label">ซ่อมออฟไลน์</span></button>
         <div class="pipe-link"></div>
         <button type="button" class="pipe-node" data-stage="ready" title="ดูรายละเอียดขั้นพร้อมรัน"><span class="pipe-dot"></span><span class="pipe-label">พร้อมรัน</span></button>
       </div>
@@ -162,10 +162,9 @@
       <div id="agent-workflow" class="workflow-bar">
         <span class="muted small">หลังรันสำเร็จ:</span>
         <button id="wf-collect" class="btn ghost" type="button" title="คัดลอกไฟล์หลักฐานของรอบที่เลือก/ล่าสุดมาเก็บถาวรใน Recordings">1 📁 เก็บหลักฐาน</button>
-        <button id="wf-export" class="btn ghost" type="button" title="ให้ AI เขียนสคริปต์ Playwright สะอาด ๆ จากรอบที่สำเร็จ (ข้อมูลทดสอบเป็นตัวแปร env สุ่มใหม่ทุกครั้งที่รัน)">2 📜 ให้ AI สร้างสคริปต์</button>
-        <button id="wf-replay" class="btn ghost" type="button" title="รันสคริปต์ซ้ำด้วยข้อมูลทดสอบใหม่ ผ่าน browser-use Repl">3 ▶ รันซ้ำข้อมูลใหม่</button>
+        <button id="wf-replay" class="btn ghost" type="button" title="รันสคริปต์ codegen จากการบันทึกซ้ำด้วยข้อมูลทดสอบใหม่">2 ▶ รันซ้ำข้อมูลใหม่</button>
         <label class="muted small">รอบ <input id="wf-replay-count" class="input" type="number" min="1" max="20" value="1" style="width:4rem;display:inline-block;padding:.15rem .35rem" title="จำนวนรอบที่จะรันซ้ำ (ข้อมูลทดสอบถูกสุ่มใหม่ทุกรอบ)"></label>
-        <button id="wf-help" class="btn ghost" type="button" title="ให้ AI สำรวจและทำ flow ใหม่เมื่อ UI เปลี่ยนหรือสคริปต์พัง">4 🧭 ให้ AI ช่วยแก้</button>
+        <button id="wf-help" class="btn ghost" type="button" title="ให้ AI สำรวจและทำ flow ใหม่เมื่อ UI เปลี่ยนหรือสคริปต์พัง">3 🧭 ให้ AI ช่วยแก้</button>
       </div>
       <div id="golden-panel" class="agent-chat">
         <div class="agent-result-head">🤖 บอทและตารางเวลา</div>
@@ -184,7 +183,7 @@
             <option value="10080">รายสัปดาห์</option>
           </select>
           <input id="sched-webhook" class="input" placeholder="Webhook URL แจ้งเตือน (ไม่บังคับ)">
-          <label class="check"><input type="checkbox" id="sched-repair" checked> ซ่อมอัตโนมัติเมื่อพัง</label>
+          <label class="check" title="ปิดใช้ถาวร: การซ่อมด้วย agent เต็มเซสชัน + รันสดซ้ำถูกห้ามเพราะช้าและCost ไม่จำกัด"><input type="checkbox" id="sched-repair" disabled> ซ่อมอัตโนมัติเมื่อพัง (ปิดใช้ถาวร)</label>
           <button id="sched-create" class="btn ghost" type="button">⏰ สร้างตารางเวลา</button>
         </div>
         <div id="schedules-list" class="muted small"></div>

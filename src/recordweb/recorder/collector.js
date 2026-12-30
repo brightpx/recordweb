@@ -190,10 +190,20 @@
            point: { x: Math.round(e.clientX), y: Math.round(e.clientY) } });
   }, true);
   const inputTimers = new Map();
+  // Combobox search text is an option label, not a secret: capture it
+  // even when general input values are masked, so codegen can replay
+  // the typed-search + Enter selection as a choose action. Native
+  // <select> values are internal entity ids and stay masked.
+  const isComboboxInput = (el) => el instanceof Element && el.tagName !== "SELECT"
+    && (el.getAttribute("role") === "combobox" || !!el.closest('[role="combobox"]'));
   const sendInput = (el) => {
     const sensitive = el.type === "password"
       || /(cc-|credit|card|cvv|otp)/i.test(el.autocomplete || "");
-    const value = (opts.values && !sensitive) ? el.value : null;
+    // opts.values is an explicit opt-in (agent recordings: maximal
+    // fidelity) — capture the real value even for sensitive fields;
+    // otherwise only combobox search text (non-sensitive) is kept.
+    const value = opts.values ? el.value
+      : (isComboboxInput(el) && !sensitive ? el.value : null);
     send({ type: "input", selector: describe(el),
            input: { value, value_length: (el.value || "").length, field_type: el.type },
            point: { x: Math.round(el.getBoundingClientRect().left + el.getBoundingClientRect().width / 2),
@@ -208,6 +218,31 @@
       inputTimers.delete(key);
       sendInput(el);
     }, 500));
+  }, true);
+  const SPECIAL_KEYS = ["Enter", "Tab", "ArrowDown", "ArrowUp", "Escape"];
+  document.addEventListener("keydown", (e) => {
+    if (!SPECIAL_KEYS.includes(e.key)) return;
+    const el = e.target;
+    if (!(el instanceof Element)) return;
+    if (!(el.matches("input, select, textarea, [contenteditable]"))) return;
+    const key = cssFor(el) || el.id || "field";
+    if (inputTimers.has(key)) {
+      clearTimeout(inputTimers.get(key));
+      inputTimers.delete(key);
+      sendInput(el);
+    }
+    send({ type: "key", key: e.key, selector: describe(el) });
+  }, true);
+  document.addEventListener("change", (e) => {
+    const el = e.target;
+    if (!(el instanceof Element)) return;
+    if (!(el.matches("input, select, textarea, [contenteditable]"))) return;
+    const key = cssFor(el) || el.id || "field";
+    if (inputTimers.has(key)) {
+      clearTimeout(inputTimers.get(key));
+      inputTimers.delete(key);
+    }
+    sendInput(el);
   }, true);
   document.addEventListener("blur", (e) => {
     const el = e.target;

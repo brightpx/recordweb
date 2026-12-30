@@ -114,7 +114,7 @@ class ScheduleCreate(BaseModel):
     interval_minutes: int = 60
     enabled: bool = True
     webhook_url: str = ""
-    max_repair_attempts: int = 1
+    max_repair_attempts: int = 0
     max_steps: int = 100
 
 
@@ -360,73 +360,6 @@ def _schedule_notify_payload(sched: dict, status: str, detail: str = "",
     }
 
 
-def _repair_task(golden_name: str, script_path: str, log_tail: str) -> str:
-    tail = re.sub(r"\d{4,}", "<digits>", log_tail or "")[-1500:]
-    return (
-        f"สคริปต์ทอง {golden_name} รันไม่สำเร็จ ให้แก้ไฟล์ {script_path} โดยตรง "
-        "(อ่านไฟล์สคริปต์และ replay log ล่าสุดที่ recordings/golden ข้างเคียงได้) "
-        "เพื่อแก้สาเหตุที่พัง ห้ามเปลี่ยนพฤติกรรมอื่นของสคริปต์ ห้ามสร้าง/ลบข้อมูลรายการอื่นในระบบ "
-        "หลังแก้ให้รันไฟล์สคริปต์ซ้ำหนึ่งครั้งเพื่อยืนยัน และรายงานว่าพังตรงไหนและแก้อะไร\n"
-        f"--- replay log ท้ายไฟล์ (ค่าตัวเลขถูกตัดแล้ว) ---\n{tail}"
-    )
-
-
-def _bundle_clicks_summary(bundle_dir, limit: int = 120) -> str:
-    """Compact, value-free summary of a recorded bundle's clicks for the
-    AI script writer: sequences + selectors only. Typed input values are
-    never included (they can contain passwords); long digit runs and URL
-    query strings are stripped."""
-    path = Path(bundle_dir) / "clicks.jsonl"
-    if not path.is_file():
-        return ""
-
-    def _clean(text) -> str:
-        return re.sub(r"\d{4,}", "<digits>", str(text))[:110]
-
-    def _sel_text(sel) -> str:
-        if isinstance(sel, dict):
-            return sel.get("css") or sel.get("text") or sel.get("id") or sel.get("tag") or ""
-        return sel or ""
-
-    try:
-        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except Exception:
-        return ""
-    lines: list[str] = []
-    total = 0
-    for raw in raw_lines:
-        if not raw.strip():
-            continue
-        try:
-            ev = json.loads(raw)
-        except Exception:
-            continue
-        if not isinstance(ev, dict):
-            continue
-        total += 1
-        if len(lines) >= limit:
-            continue
-        etype = str(ev.get("type") or "event")
-        sel = ev.get("selector")
-        if etype == "nav":
-            url = str(ev.get("url") or "").split("?", 1)[0].split("#", 1)[0]
-            lines.append(f"nav {_clean(url)}")
-        elif etype == "input":
-            val = ev.get("input")
-            vlen = len(str(val)) if isinstance(val, str) else 0
-            lines.append(f"input sel={_clean(_sel_text(sel))} (value {vlen} chars, redacted)")
-        elif sel:
-            lines.append(f"{etype} sel={_clean(_sel_text(sel))}")
-        else:
-            lines.append(etype)
-    if total == 0:
-        return ""
-    out = [f"bundle clicks: {total} events (showing {len(lines)})", *lines]
-    if total > len(lines):
-        out.append(f"... ({total - len(lines)} more events omitted)")
-    return "\n".join(out)
-
-
 def _is_codegen_script(path) -> bool:
     try:
         head = Path(path).read_text(encoding="utf-8", errors="replace")[:500]
@@ -445,15 +378,33 @@ def _codegen_verified(recordings: Path, run_id: str) -> bool:
     return isinstance(data, dict) and data.get("exit_code") == 0
 
 
-def _codegen_repair_task(run_id: str, script_path: str, log_tail: str) -> str:
-    tail = re.sub(r"\d{4,}", "<digits>", log_tail or "")[-1500:]
-    return (
-        f"สคริปต์ {script_path} (รันยืนยันรอบ {run_id}) รันไม่ผ่าน ให้แก้ไฟล์นั้นโดยตรงจนรันจบ exit 0 "
-        "โดยรันไฟล์ซ้ำเพื่อตรวจซ้ำ ห้ามแตะไฟล์อื่นและห้ามสร้าง/ลบข้อมูลรายการเดิมในระบบ "
-        "ถ้าต้องใส่รหัสผ่านให้อ่านจาก os.environ.get(\"RW_MAKER_PASSWORD\") เท่านั้น "
-        "ห้ามเขียนรหัสผ่านจริงลงไฟล์\n"
-        f"--- replay log ท้ายไฟล์ (mask ตัวเลขแล้ว) ---\n{tail}"
-    )
+def _offline_heal_and_verify(bundle_dir, script_path, max_heal_attempts: int = 3) -> dict:
+    """Deterministic L0 loop: heal ungrounded locators in a generated
+    script from the recorded DOM snapshots, then re-verify offline.
+    Cheap and bounded (no LLM, no browser, no live replay); stops as
+    soon as a pass changes nothing."""
+    from recordweb.exporter.codegen import heal_script, offline_locator_report
+
+    report = offline_locator_report(bundle_dir, script_path=script_path)
+    heal_attempts = 0
+    if not report.get("available") or report.get("verified"):
+        return {"available": bool(report.get("available")),
+                "verified": bool(report.get("verified")),
+                "heal_attempts": 0, "report": report}
+    for _ in range(max(0, int(max_heal_attempts or 0))):
+        try:
+            changed, _note = heal_script(bundle_dir, script_path)
+        except Exception:
+            break
+        if not changed:
+            break
+        heal_attempts += 1
+        report = offline_locator_report(bundle_dir, script_path=script_path)
+        if report.get("verified") or not report.get("available"):
+            break
+    return {"available": bool(report.get("available")),
+            "verified": bool(report.get("verified")),
+            "heal_attempts": heal_attempts, "report": report}
 
 
 def _write_recorded_export(recordings: Path, run_id: str):
@@ -487,99 +438,26 @@ def _write_recorded_export(recordings: Path, run_id: str):
         return None
 
 
-def _ai_script_task(run_id: str, profile: str, bundle_summary: str = "") -> str:
-    task = (
-        "งานนี้ห้ามทำ flow ธุรกิจซ้ำ ห้ามสร้าง/ส่งข้อมูลใด ๆ ในระบบเด็ดขาด\n"
-        f"จากบทสนทนาและขั้นตอนที่ทำสำเร็จในรอบของ {run_id} ให้เขียนสคริปต์ Python แบบ standalone "
-        "ที่ทำ flow เดียวกันซ้ำได้ โดยใช้ Playwright sync API เท่านั้น\n"
-        f"- เปิด Chromium แบบ persistent context ด้วย user_data_dir อ่านจาก env RW_AGENT_PROFILE "
-        f"ถ้าไม่มีให้ใช้ {profile}\n"
-        "- headless อ่านจาก env RW_TEST_HEADLESS ('1' = ซ่อนหน้าต่าง)\n"
-        "- ข้อมูลทดสอบทุกค่าที่กรอกในฟอร์มต้องอ่านจาก environment variable: "
-        "RW_TEST_THAI_ID, RW_TEST_PHONE, RW_TEST_EMAIL, RW_TEST_NAME "
-        "(และ RW_TEST_<FIELD> สำหรับค่าอื่นที่จำเป็น) ห้าม hardcode ค่าจากรอบก่อน\n"
-        "- ถ้า env ไม่มีค่า ให้สคริปต์สุ่มสร้างค่าใหม่เองทุกครั้งที่รัน โดยใช้ "
-        "random.Random(int(os.environ.get('RW_TEST_SEED', '0'))) เป็น seed "
-        "(เลขบัตรประชาชน 13 หลักต้องมี checksum ถูกต้อง)\n"
-        "- ค่าที่ระบบสร้างให้ระหว่าง flow (เช่น รหัสลูกค้า/เลขอ้างอิง) ห้าม hardcode "
-        "ให้อ่านจากหน้าจอระหว่างรันแล้วนำไปใช้ต่อในสคริปต์\n"
-        "- ใช้ locator ที่ทนทาน (get_by_label/get_by_role/get_by_text) รอด้วย "
-        "expect/wait_for_selector แทน sleep ยาว ๆ และ assert ผลสำเร็จที่มองเห็นบนหน้า\n"
-        "- ตัวช่วยค้นหา element (find_control) ต้องวนรอสูงสุด ~10 วินาทีจน element โผล่ "
-        "(ฟิลด์ dependent อาจโผล่หลังเลือกค่าก่อนหน้า) และยอมรับ control ที่เป็น button/div ที่มี role=combobox ด้วย ไม่ใช่แค่ input/select "
-        "input แบบ combobox อาจมี visible=false แต่กด/พิมพ์ได้เมื่อ focus ให้ยอมรับ element role=combobox ที่ attached และ enabled แม้ไม่ visible\n"
-        "- widget combobox: คลิกที่กรอบ container (toggle-button) ไม่ใช่ input แคบข้างใน "
-        "และถ้า locator หา option ไม่เจอ ให้ fallback ใช้ JS ค้นหา li/[role=option] ที่ข้อความมี option text อยู่แล้ว element.click() "
-        "แล้วพิมพ์ค้นหาด้วยคีย์บอร์ดจริง (press_sequentially) ไม่ใช่ fill() อย่างเดียว รายการตัวเลือกอาจมีรหัสย่อยนำหน้า (เช่น 'MBL - ...') ให้จับคู่แบบ contains หลังลอง exact ก่อน\n"
-        "- combobox แบบค้นหาได้: พิมพ์ข้อความค้นหา (option text) ลงในช่องก่อนเสมอ "
-        "แล้วรอรายการตัวเลือกโผล่มาค่อยคลิก (exact=False) ห้าม assume ว่ารายการเปิดพร้อมใช้ทันทีหลังคลิก control\n"
-        "- ฟิลด์ที่เป็น combobox (role=combobox) เช่น รหัสไปรษณีย์ จังหวัด อำเภอ/เขต ตำบล/แขวง "
-        "ห้ามใช้ fill_field กับ combobox เด็ดขาด: fill() ใส่ข้อความแต่ไม่ได้เลือก option "
-        "ทำให้ widget ยัง invalid ให้ใช้ choose_option (คลิก container -> พิมพ์ค้นหา -> คลิก option) "
-        "กับทุก combobox เสมอ แม้ค่าจะเป็นตัวเลข/รหัสก็ตาม\n"
-        "- ตัวช่วยค้นหา control (find_control) ต้องลอง exact match ทุก label ก่อน substring เสมอ "
-        "และเมื่อ label เดียวกันมีหลาย control (เช่น ประเภทลูกค้า ที่มีทั้งตัว disabled และตัวที่ต้องเลือก) "
-        "ให้เลือกตัวที่ enabled ไม่ใช่ตัวแรกใน DOM label ที่เป็นส่วนหนึ่งของ label อื่น "
-        "(เช่น 'ชื่อ [ไทย]' อยู่ใน 'คำนำหน้าชื่อ [ไทย]') จะจับคู่ผิดตัวถ้า match แบบ substring ก่อน exact\n"
-        "- เช็คชนิด element จาก tagName ต้องทำ .toLowerCase() ก่อนเสมอ "
-        "(tagName เป็นตัวพิมพ์ใหญ่ เช่น 'INPUT'/'SELECT' การเทียบตัวพิมพ์เล็กตรง ๆ จะไม่มีวันเจอ)\n"
-        "- switch (เช่น ที่อยู่เริ่มต้น) ให้คลิก element ที่มี role=switch ซึ่งเป็นปุ่มด้านใน "
-        "ไม่ใช่ container .widget-switch ด้านนอก (คลิก container แล้วสถานะไม่เปลี่ยน) "
-        "และหลังคลิกต้องอ่าน aria-checked ยืนยันว่าตรงกับค่าที่ต้องการ ถ้ายังไม่เปลี่ยนให้ลอง JS click ซ้ำ\n"
-        "- วันที่ที่สร้างแบบสุ่มต้องอยู่ในช่วงที่ถูกต้องเทียบกับวันปัจจุบันเสมอ "
-        "(เช่น วันหมดอายุบัตรต้องไม่ต่ำกว่าวันปัจจุบัน ให้บวกปีจนพ้นวันนี้ด้วย date.today())\n"
-        "- ตัวเลือกใน combobox/listbox ให้ลองจับคู่แบบตรงเป๊ะก่อน แล้วค่อยแบบข้อความมีอยู่ภายใน (contains) "
-        "เพราะ option จริงอาจมีข้อความย่อย/คำอธิบายปนอยู่ ทำให้เทียบเท่ากันเป๊ะไม่ผ่าน\n"
-        "- ห้ามใช้ get_by_text(..., exact=True) กับปุ่ม/ตัวเลือกที่ต้องกด "
-        "(ให้ใช้ exact=False หรือ get_by_role(name=...)) เพราะข้อความบนหน้าจออาจมีข้อความย่อยเพิ่ม "
-        "และให้รอ element visible ก่อนคลิกทุกครั้ง\n"
-        "- ตั้ง stdout/stderr เป็น utf-8 ด้วย reconfigure กันปัญหา encoding บน Windows\n"
-        "- ห้ามอ่านไฟล์ใด ๆ ใน workspace (ห้ามอ่าน context/cell files หรือประวัติไฟล์ดิบ) "
-        "ให้เขียนสคริปต์จากบทสนทนาที่มีอยู่โดยตรง ไม่ต้องสำรวจไฟล์หรือหน้าเว็บเพิ่ม ถ้าจำ selector บางจุดไม่ได้ให้ใช้ locator แบบ get_by_label/get_by_text ที่กว้างและทนทานแทน\n"
-        "- ตอบกลับด้วยโค้ดในบล็อก ```python เท่านั้น ไม่ต้องอธิบายยาว และไม่ต้องทำ flow จริงในรอบนี้"
-    )
-    if bundle_summary:
-        task += (
-            "\n- หลักฐานจาก bundle ที่บันทึกขณะรันนี้ (ลำดับขั้นและ selector จริง "
-            "ใช้ยืนยันขั้นตอน ห้ามคัดลอกค่าข้อมูลดิบในนั้น):\n"
-            + bundle_summary + "\n"
-            "- ถ้า bundle summary ขัดกับบทสนทนา ให้ยึดบทสนทนาและใช้ locator "
-            "แบบทนทาน (label/role/text) แทน selector ดิบ\n"
-        )
-    return task
-
-
-def _spawn_ai_script_writer(recordings: Path, run_id: str, bundle_summary: str = ""):
-    """Spawn the low-effort script-writing turn for <run_id>; the runner
-    extracts the code block from its reply into <run_id>-ai.py."""
-    runs_dir = recordings / "agent-runs"
-    run_data = json.loads((runs_dir / f"{run_id}.json").read_text(encoding="utf-8"))
-    profile = str(recordings / "agent-profile")
-    task = _ai_script_task(run_id, profile, bundle_summary)
-    script_run_id = ("run-" + datetime.now().strftime("%Y%m%d-%H%M%S")
-                     + "-" + uuid.uuid4().hex[:6] + "-script")
-    script_out = runs_dir / f"{run_id}-ai.py"
-    provider = _current_provider()
-    saved = str(_load_settings(recordings).get("opencode_go_model") or "").strip()
-    model = saved if (provider in ("opencode-go", "opencode") and saved) else None
-    # Script-writing is a writing task over existing context: force low
-    # effort + few steps so it answers in seconds instead of minutes
-    # (the saved max effort made single requests take minutes).
-    effort = "low" if provider in ("opencode-go", "opencode", "openai") else None
-    url = str(run_data.get("url") or "") if isinstance(run_data, dict) else ""
-    proc = _spawn_agent(recordings, script_run_id, url, task, 6, False,
-                        model, resume=True, reasoning_effort=effort,
-                        keep_browser_open=False, script_out=script_out)
-    return proc, script_run_id, script_out, url
+def _pipeline_should_detect_new_run(pipe: dict, agent_id, waiting_done: bool) -> bool:
+    """A finished pipeline (ready/done) must not block detection of the
+    next agent run: the watcher falls through to new-run detection when
+    a different, non-writer run finished and is only holding Chrome open."""
+    if not waiting_done or not agent_id:
+        return False
+    if str(agent_id).endswith("-script"):
+        return False
+    return str(agent_id) != str((pipe or {}).get("run_id") or "")
 
 
 def _auto_pipeline_begin(recordings: Path, state: dict, run_id: str, attempt: int = 1) -> bool:
     """Fast path first: the deterministic codegen script is written
     synchronously and the pipeline is immediately ready (unverified).
-    Verification, repairs and the AI writer polish then run in the
-    watcher background (see _pipeline_start_verify) without blocking the
-    user. Disable everything with RW_AUTO_PIPELINE=0, or only the verify
-    cycle with RW_CODEGEN_VERIFY=0."""
+    Verification (L0 offline grounding + deterministic locator heal,
+    then L1 safe reads) runs in the watcher background (see
+    _pipeline_start_verify). It never spawns an automatic agent repair
+    or a live replay loop. Disable everything with
+    RW_AUTO_PIPELINE=0, or only the verify cycle with
+    RW_CODEGEN_VERIFY=0."""
     if (os.environ.get("RW_AUTO_PIPELINE") or "1").strip().lower() in ("0", "false", "no"):
         return False
     bundle_dir = recordings / f"{run_id}.record"
@@ -601,32 +479,18 @@ def _auto_pipeline_begin(recordings: Path, state: dict, run_id: str, attempt: in
                              "error": ""}
         state["pipeline_proc"] = None
         return True
-    # No recorded script could be built: legacy writer-first path.
-    summary = _bundle_clicks_summary(bundle_dir)
-    try:
-        proc, script_run_id, script_out, url = _spawn_ai_script_writer(
-            recordings, run_id, summary)
-    except Exception:
-        state["pipeline"] = {"status": "failed", "run_id": run_id,
-                             "attempts": attempt, "recorded": recorded,
-                             "ai_script": None, "verified": False,
-                             "repair_attempts": 0, "background": "done",
-                             "error": "เริ่มตัวเขียนสคริปต์ไม่สำเร็จ"}
-        return False
-    state["pipeline"] = {"status": "generating", "run_id": run_id,
+    # No script could be built from the recording: fail cleanly. The
+    # standard pipeline is codegen-only — there is no AI-writer fallback
+    # anymore (it was slow, token-heavy, and off-standard).
+    state["pipeline"] = {"status": "failed", "run_id": run_id,
                          "attempts": attempt, "recorded": recorded,
                          "ai_script": None, "verified": False,
-                         "repair_attempts": 0, "background": "writer",
+                         "repair_attempts": 0, "background": "done",
                          "started_at": datetime.now(timezone.utc).isoformat(),
-                         "error": ""}
-    state["pipeline_proc"] = proc
-    state["agent_proc"] = proc
-    state["agent_id"] = script_run_id
-    state["agent_url"] = url
-    state["agent_task"] = "สร้างสคริปต์อัตโนมัติจากรอบ " + run_id
-    state["agent_out"] = str(recordings / "agent-runs" / f"{script_run_id}.json")
-    state["agent_log"] = str(recordings / "agent-runs" / f"{script_run_id}.log")
-    return True
+                         "error": "สร้างสคริปต์จากบันทึกไม่ได้ (คลิกที่บันทึกมีไม่พอ) "
+                                  "— บันทึกใหม่โดยใส่ URL เริ่มต้น"}
+    state["pipeline_proc"] = None
+    return False
 
 
 def _read_runner_registry(recordings: Path) -> list[dict]:
@@ -1308,24 +1172,27 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         return _auto_pipeline_begin(recordings, state, target, attempt=attempt)
 
     def _pipeline_checks_failed(target: str, cur: dict, detail: str) -> None:
+        # Terminal state for a failed check: the codegen script stays
+        # runnable (step 3) but unverified. Automatic agent repair is
+        # banned (full-session resume + live replay per attempt is slow
+        # and unbounded in cost); deterministic offline heal has already
+        # been attempted by the caller. The user can press step 2/4 to
+        # involve AI manually.
         runs_dir = recordings / "agent-runs"
         ai_script = runs_dir / f"{target}-ai.py"
-        used = int(cur.get("repair_attempts") or 0)
-        if used < 2:
-            _pipeline_start_repair(target, used + 1)
-        elif not ai_script.is_file():
-            state["pipeline"] = {**cur, "status": "ready", "verified": False,
-                                 "error": detail or "codegen verify failed"}
-            _pipeline_spawn_writer(target)
-        else:
-            state["pipeline"] = {**cur, "status": "ready", "background": "done",
-                                 "verified": False, "ai_script": ai_script.name,
-                                 "error": detail or "codegen verify failed"}
+        state["pipeline"] = {**cur, "status": "ready", "background": "done",
+                             "verified": False,
+                             "ai_script": ai_script.name if ai_script.is_file()
+                             else cur.get("ai_script"),
+                             "error": detail or "codegen verify failed "
+                             "(offline heal exhausted; no automatic agent repair)"}
+        state["pipeline_proc"] = None
 
     def _pipeline_start_l2(target: str, cur: dict) -> None:
         runs_dir = recordings / "agent-runs"
         recorded = runs_dir / f"{target}-recorded.py"
         ai_script = runs_dir / f"{target}-ai.py"
+        bundle_dir = recordings / f"{target}.record"
         state["pipeline"] = {**cur, "status": "ready", "background": "verifying",
                              "error": ""}
         state["pipeline_proc"] = None
@@ -1364,7 +1231,21 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
                 state["pipeline"] = _retry_cur
                 _pipeline_start_l2(target, _retry_cur)
                 return
-            _pipeline_checks_failed(target, cur2, f"L2 verify failed exit {rc}")
+            # Heal locators deterministically offline, but never loop a
+            # live replay automatically: finish unverified and let the
+            # user re-confirm by running step 3 manually.
+            try:
+                heal = _offline_heal_and_verify(bundle_dir, recorded)
+            except Exception:
+                heal = {"verified": False, "heal_attempts": 0}
+            cur2 = {**cur2,
+                    "repair_attempts": int(cur2.get("repair_attempts") or 0)
+                    + int(heal.get("heal_attempts") or 0)}
+            _note = ("locator healed offline; rerun step 3 to re-confirm live"
+                     if heal.get("verified")
+                     else "offline heal could not ground all locators")
+            _pipeline_checks_failed(
+                target, cur2, f"L2 verify failed exit {rc}; {_note}")
 
         _start_script_replay(recorded, runs_dir / f"{target}-recorded-verify.log",
                              f"codegen-verify:{target}", 1, runs_dir, on_done=_done)
@@ -1379,12 +1260,16 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         recorded = runs_dir / f"{target}-recorded.py"
         ai_script = runs_dir / f"{target}-ai.py"
         bundle_dir = recordings / f"{target}.record"
-        # ── L0: offline grounding ──
+        # ── L0: offline grounding of the generated script itself, with
+        # deterministic heal from the recorded snapshots when a locator
+        # does not ground (bounded passes, no LLM/browser/live replay).
         try:
-            from recordweb.exporter.codegen import offline_locator_report
-            l0 = offline_locator_report(bundle_dir)
+            l0_res = _offline_heal_and_verify(bundle_dir, recorded)
+            l0 = l0_res.get("report") or {}
+            heal_attempts = int(l0_res.get("heal_attempts") or 0)
         except Exception:
             l0 = {"available": False, "verified": False}
+            heal_attempts = 0
         l0_ok = (not l0.get("available")) or bool(l0.get("verified"))
         # ── L1: safe API replay ──
         l1_ok = True
@@ -1422,6 +1307,8 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
             else:
                 l1_note = "L1 skipped (non-loopback origin)"
         cur = state.get("pipeline") or {}
+        cur = {**cur, "repair_attempts": int(cur.get("repair_attempts") or 0)
+               + heal_attempts}
         if l0_ok and l1_ok:
             if (os.environ.get("RW_CODEGEN_L2") or "").strip().lower() in ("1", "true", "yes"):
                 _pipeline_start_l2(target, cur)
@@ -1444,7 +1331,8 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         _pipeline_checks_failed(
             target, cur,
             " ".join(x for x in (l1_note if not l1_ok else "",
-                                  "" if l0_ok else "L0 locator grounding failed") if x))
+                                  "" if l0_ok else "L0 locator grounding "
+                                  "failed after offline heal") if x))
 
     def _pipeline_start_verify(target: str, pipe: dict) -> None:
         runs_dir = recordings / "agent-runs"
@@ -1458,71 +1346,14 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
                                  "error": ""}
             state["pipeline_proc"] = None
             return
-        # The writer/repair Chromium may still be shutting down and hold
-        # the profile lock; sweep parent-dead profile Chromes first.
+        # A writer Chromium may still be shutting down and hold the
+        # profile lock; sweep parent-dead profile Chromes first.
         _reap_stale_profile_chromes(recordings)
         state["pipeline"] = {**pipe, "status": "ready", "background": "verifying",
                              "error": ""}
         state["pipeline_proc"] = None
         threading.Thread(target=_pipeline_run_checks, args=(target,),
                          daemon=True).start()
-
-    def _pipeline_start_repair(target: str, attempt: int) -> None:
-        _reap_stale_profile_chromes(recordings)
-        runs_dir = recordings / "agent-runs"
-        recorded = runs_dir / f"{target}-recorded.py"
-        log_path = runs_dir / f"{target}-recorded-verify.log"
-        tail = ""
-        try:
-            tail = "\n".join(log_path.read_text(
-                encoding="utf-8", errors="replace").splitlines()[-30:])
-        except Exception:
-            pass
-        task = _codegen_repair_task(target, str(recorded), tail)
-        run_id = ("run-" + datetime.now().strftime("%Y%m%d-%H%M%S")
-                  + "-" + uuid.uuid4().hex[:6] + "-repair")
-        provider = _current_provider()
-        saved = str(_load_settings(recordings).get("opencode_go_model") or "").strip()
-        model = saved if (provider in ("opencode-go", "opencode") and saved) else None
-        effort = "low" if provider in ("opencode-go", "opencode", "openai") else None
-        proc = _spawn_agent(recordings, run_id, "", task, 60, False, model,
-                            resume=True, reasoning_effort=effort,
-                            keep_browser_open=False)
-        cur = state.get("pipeline") or {}
-        state["pipeline"] = {**cur, "status": "ready", "background": "repairing",
-                             "repair_attempts": attempt, "run_id": target,
-                             "error": ""}
-        state["pipeline_proc"] = proc
-        state["agent_proc"] = proc
-        state["agent_id"] = run_id
-        state["agent_url"] = ""
-        state["agent_task"] = "ซ่อมสคริปต์อัตโนมัติ " + target
-        state["agent_out"] = str(runs_dir / f"{run_id}.json")
-        state["agent_log"] = str(runs_dir / f"{run_id}.log")
-
-    def _pipeline_spawn_writer(target: str) -> None:
-        runs_dir = recordings / "agent-runs"
-        try:
-            proc, script_run_id, script_out, url = _spawn_ai_script_writer(
-                recordings, target,
-                _bundle_clicks_summary(recordings / f"{target}.record"))
-        except Exception:
-            cur = state.get("pipeline") or {}
-            state["pipeline"] = {**cur, "status": "ready", "background": "done",
-                                 "verified": False,
-                                 "error": "codegen verify failed; AI writer spawn failed"}
-            state["pipeline_proc"] = None
-            return
-        cur = state.get("pipeline") or {}
-        state["pipeline"] = {**cur, "status": "ready", "background": "writer",
-                             "error": ""}
-        state["pipeline_proc"] = proc
-        state["agent_proc"] = proc
-        state["agent_id"] = script_run_id
-        state["agent_url"] = url
-        state["agent_task"] = "สร้างสคริปต์อัตโนมัติจากรอบ " + target
-        state["agent_out"] = str(runs_dir / f"{script_run_id}.json")
-        state["agent_log"] = str(runs_dir / f"{script_run_id}.log")
 
     def _pipeline_tick() -> None:
         """Auto-pipeline watcher step: when a normal agent run finishes
@@ -1532,25 +1363,16 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         retried once, then marked failed (manual step-2 button can retry)."""
         pipe = state.get("pipeline") or {}
         if pipe.get("status") == "ready":
-            # Fast path: codegen script is already usable; verification,
-            # repairs and writer polish continue in the background.
+            # Fast path: codegen script is already usable; verification
+            # (with offline heal) continues in the background.
             bg = pipe.get("background")
             if bg == "queued":
                 if _busy_for_background():
                     return
                 if pipe.get("run_id"):
                     _pipeline_start_verify(pipe.get("run_id"), pipe)
-            elif bg == "repairing":
-                proc = state.get("pipeline_proc")
-                if proc is not None:
-                    try:
-                        if proc.poll() is None:
-                            return
-                    except Exception:
-                        pass
-                if pipe.get("run_id"):
-                    _pipeline_start_verify(pipe.get("run_id"), pipe)
-            elif bg == "writer":
+                return
+            if bg == "writer":
                 proc = state.get("pipeline_proc")
                 if proc is not None:
                     try:
@@ -1562,7 +1384,18 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
                 state["pipeline"] = {**pipe, "background": "done",
                                      "ai_script": _ai.name if _ai.is_file() else pipe.get("ai_script")}
                 state["pipeline_proc"] = None
-            return
+                return
+            if bg == "done":
+                try:
+                    _waiting = bool(_agent_done_waiting())
+                except Exception:
+                    _waiting = False
+                if not _pipeline_should_detect_new_run(
+                        pipe, state.get("agent_id"), _waiting):
+                    return
+                # fall through: a newer agent run finished; detect it below
+            else:
+                return
         if pipe.get("status") == "generating":
             proc = state.get("pipeline_proc")
             if proc is not None:
@@ -1586,18 +1419,6 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
             return
         if pipe.get("status") == "verifying":
             return  # completion handled by the replay on_done callback
-        if pipe.get("status") == "repairing":
-            proc = state.get("pipeline_proc")
-            if proc is not None:
-                try:
-                    if proc.poll() is None:
-                        return
-                except Exception:
-                    pass
-            target = pipe.get("run_id")
-            if target:
-                _pipeline_start_verify(target, pipe)
-            return
         try:
             waiting_done = bool(_agent_done_waiting())
         except Exception:
@@ -2194,37 +2015,6 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         return FileResponse(script, media_type="text/x-python",
                             filename=script.name, headers=_headers)
 
-    @app.post("/api/agent-runs/{run_id}/ai-script")
-    def agent_run_ai_script(run_id: str):
-        """Step 2 (AI-authored): spawn a script-writing turn in the same
-        session that turns the successful flow of this run into a clean
-        standalone Playwright script with env-parameterized fresh data.
-        The runner writes the code block from the reply to
-        <run_id>-ai.py via --script-out."""
-        _clear_waiting_agent()
-        rec = state.get("recorder")
-        if (rec is not None and rec.poll() is None) or _scan_proc() is not None \
-                or _agent_proc() is not None or _replay_active():
-            raise HTTPException(409, "a recording, scan, agent run or replay is already running")
-        runs_dir = recordings / "agent-runs"
-        run_path = runs_dir / f"{run_id}.json"
-        if not run_path.is_file():
-            raise HTTPException(404, "agent run not found")
-        try:
-            run_data = json.loads(run_path.read_text(encoding="utf-8"))
-        except Exception:
-            raise HTTPException(404, "agent run not found")
-        proc, script_run_id, script_out, url = _spawn_ai_script_writer(recordings, run_id)
-        state["agent_proc"] = proc
-        state["agent_id"] = script_run_id
-        state["agent_url"] = url
-        state["agent_task"] = "เขียนสคริปต์จากรอบ " + run_id
-        state["agent_out"] = str(runs_dir / f"{script_run_id}.json")
-        state["agent_log"] = str(runs_dir / f"{script_run_id}.log")
-        return {"started": True, "id": script_run_id, "target_id": run_id,
-                "script": script_out.name,
-                "pid": getattr(proc, "pid", None)}
-
     @app.get("/api/agent-runs/{run_id}/ai-script/download")
     def agent_run_ai_script_download(run_id: str):
         """Download the AI-authored rerun script for a run."""
@@ -2294,16 +2084,11 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         runs_dir = recordings / "agent-runs"
         if not (runs_dir / f"{run_id}.json").is_file():
             raise HTTPException(404, "agent run not found")
-        # Preference: verified codegen script first, then the AI script,
-        # then an unverified codegen recording, then the cell export.
+        # Preference (standard pipeline): the recorded codegen script —
+        # verified builds first-class, unverified still runnable — then
+        # the cell export. Legacy AI-authored files are never selected.
         recorded = runs_dir / f"{run_id}-recorded.py"
-        ai_script = runs_dir / f"{run_id}-ai.py"
-        if recorded.is_file() and _is_codegen_script(recorded) \
-                and _codegen_verified(recordings, run_id):
-            script = recorded
-        elif ai_script.is_file():
-            script = ai_script
-        elif recorded.is_file():
+        if recorded.is_file():
             script = recorded
         else:
             script = runs_dir / f"{run_id}.py"
@@ -2684,44 +2469,12 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
                 _finish_schedule(sid, "success", f"exit 0 in {round(dur, 1)}s",
                                  exit_code=0)
             else:
-                sched = _schedule_by_id(sid) or {}
-                if attempts_used < int(sched.get("max_repair_attempts") or 0):
-                    _schedule_start_repair(sid, name, attempts_used + 1)
-                else:
-                    _finish_schedule(sid, "failed", f"exit {rc}", exit_code=rc)
+                # No automatic agent repair for schedules either: finish
+                # failed (webhook notifies) instead of spawning a
+                # full-session agent + live rerun loop. attempts_used is
+                # kept only for call-site compatibility.
+                _finish_schedule(sid, "failed", f"exit {rc}", exit_code=rc)
         return _done
-
-    def _schedule_start_repair(sid: str, name: str, attempt: int) -> None:
-        sched = _schedule_by_id(sid) or {}
-        script = recordings / "golden" / f"{name}.py"
-        log_path = recordings / "golden" / f"{name}.replay.log"
-        tail = ""
-        try:
-            tail = "\n".join(log_path.read_text(
-                encoding="utf-8", errors="replace").splitlines()[-30:])
-        except Exception:
-            pass
-        task = _repair_task(name, str(script), tail)
-        run_id = ("run-" + datetime.now().strftime("%Y%m%d-%H%M%S")
-                  + "-" + uuid.uuid4().hex[:6] + "-repair")
-        provider = _current_provider()
-        saved = str(_load_settings(recordings).get("opencode_go_model") or "").strip()
-        model = saved if (provider in ("opencode-go", "opencode") and saved) else None
-        effort = "low" if provider in ("opencode-go", "opencode", "openai") else None
-        url = str(sched.get("url") or "")
-        proc = _spawn_agent(recordings, run_id, url, task, 30, False, model,
-                            resume=True, reasoning_effort=effort,
-                            keep_browser_open=False)
-        pending = state.setdefault("_sched_pending", {})
-        pending[sid] = {"kind": "repair", "golden": name,
-                        "attempts": attempt, "proc": proc}
-        state["agent_proc"] = proc
-        state["agent_id"] = run_id
-        state["agent_url"] = url
-        state["agent_task"] = "ซ่อมสคริปต์ทอง " + name
-        state["agent_out"] = str(recordings / "agent-runs" / f"{run_id}.json")
-        state["agent_log"] = str(recordings / "agent-runs" / f"{run_id}.log")
-        _touch_schedule(sid, last_status=f"repairing:{attempt}")
 
     def _schedule_execute(sched: dict) -> bool:
         sid = sched.get("id")
@@ -2785,19 +2538,7 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
                 except Exception:
                     pass
             del pending[sid]
-            if info.get("kind") == "repair":
-                name = info.get("golden")
-                attempts = int(info.get("attempts") or 1)
-                script = recordings / "golden" / f"{name}.py"
-                if script.is_file() and not _busy_for_background():
-                    _touch_schedule(sid, last_status="running")
-                    _start_script_replay(
-                        script, recordings / "golden" / f"{name}.replay.log",
-                        f"golden:{name}", 1, _golden_dir(),
-                        on_done=_schedule_golden_done(sid, name, attempts))
-                else:
-                    _finish_schedule(sid, "failed", "repair rerun unavailable")
-            elif info.get("kind") == "agent":
+            if info.get("kind") == "agent":
                 result = None
                 try:
                     result = json.loads((recordings / "agent-runs"
@@ -2848,7 +2589,9 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
             "interval_minutes": min(max(int(body.interval_minutes or 60), 1), 10080),
             "enabled": bool(body.enabled),
             "webhook_url": (body.webhook_url or "").strip(),
-            "max_repair_attempts": min(max(int(body.max_repair_attempts or 0), 0), 5),
+            # Forced 0: automatic agent repair is banned (see
+            # _schedule_golden_done); field kept for API compatibility.
+            "max_repair_attempts": 0,
             "max_steps": min(max(int(body.max_steps or 100), 1), 300),
             "last_run_at": None, "last_status": "", "last_detail": "",
             "last_exit_code": None, "last_finished_at": None,

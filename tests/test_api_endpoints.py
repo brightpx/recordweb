@@ -165,6 +165,39 @@ def test_schedule_failure_notifies_webhook(tmp_path, monkeypatch):
     assert sent[-1][1]["exit_code"] == 3
 
 
+def test_schedule_golden_failure_never_spawns_agent_repair(tmp_path, monkeypatch):
+    client = TestClient(create_app(tmp_path))
+    _setup_golden(client, tmp_path, 'raise SystemExit(3)\n')
+    spawned = []
+
+    class _FakeProc:
+        def poll(self):
+            return 0
+
+    def fake_spawn(*a, **k):
+        spawned.append((a, k))
+        return _FakeProc()
+
+    monkeypatch.setattr(server_app, "_spawn_agent", fake_spawn)
+    r = client.post("/api/schedules", json={
+        "name": "no-agent-repair", "kind": "golden", "target": "run-g1",
+        "interval_minutes": 60, "enabled": True, "max_repair_attempts": 2})
+    assert r.status_code == 200, r.text
+    # auto agent repair is banned: stored attempts are forced to zero
+    assert r.json()["max_repair_attempts"] == 0
+    sid = r.json()["id"]
+    assert client.post(f"/api/schedules/{sid}/run").status_code == 200
+
+    def done(c):
+        for s in c.get("/api/schedules").json():
+            if s["id"] == sid and s.get("last_status") == "failed":
+                return s
+        return None
+
+    assert _poll_until(client, done) is not None
+    assert spawned == []
+
+
 def test_api_test_defaults_align_with_ui_buttons(tmp_path, monkeypatch):
     _make_bundle(tmp_path)
     seen = {}
