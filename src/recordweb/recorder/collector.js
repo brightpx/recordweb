@@ -12,10 +12,15 @@
                       viewport: { w: window.innerWidth, h: window.innerHeight }, ...obj };
     try {
       if (opts.transport === "beacon") {
-        // Loopback beacon receiver started by the MITM addon. Loopback is
-        // a secure context, so HTTPS pages may fetch it (no mixed-content
-        // block), and Chrome bypasses the proxy for loopback so it lands
-        // directly on the recorder, never on the network.
+        // Loopback beacon receiver (MITM addon or the recorder's own
+        // beacon server). Loopback is a secure context, so HTTPS pages may
+        // fetch it (no mixed-content block), and Chrome bypasses the proxy
+        // for loopback so it lands directly on the recorder. Also queue
+        // locally as a fallback if the fetch is blocked (e.g. CSP).
+        (window.__rwQueue = window.__rwQueue || []).push(payload);
+        if (window.__rwQueue.length > 1000) {
+          window.__rwQueue.splice(0, window.__rwQueue.length - 1000);
+        }
         fetch(opts.beacon_url || "https://recordweb.invalid/clicks", {
           method: "POST", body: JSON.stringify(payload), keepalive: true,
         }).catch(() => {});
@@ -30,6 +35,15 @@
       }
     } catch (e) {}
   };
+  // On navigation the in-page queue would die with the document; flush
+  // whatever is left through the console channel (handled by _on_console).
+  window.addEventListener("pagehide", () => {
+    const q = window.__rwQueue || [];
+    for (const p of q) {
+      try { console.log("__RW__" + JSON.stringify(p)); } catch (e) {}
+    }
+    window.__rwQueue = [];
+  });
   const cssFor = (el) => {
     if (!el || !(el instanceof Element)) return undefined;
     if (el.id) return "#" + CSS.escape(el.id);

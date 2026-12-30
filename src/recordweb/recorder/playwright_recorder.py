@@ -7,6 +7,7 @@ Plus tracing, video, screenshots, DOM snapshots, console, websocket frames,
 user actions (collector.js) and storage state.
 """
 import json
+import queue
 import shutil
 import threading
 import time
@@ -22,6 +23,46 @@ from recordweb.bundle.writer import BundleWriter, existing_max_seq
 from .cdp_capture import CdpCapture
 
 _COLLECTOR = Path(__file__).with_name("collector.js").read_text(encoding="utf-8")
+
+
+def _start_beacon_server(q):
+    """Tiny loopback HTTP receiver for collector beacon payloads.
+
+    Fetch-with-keepalive survives page navigations (unlike the in-page
+    queue or console messages sent during unload), so click/input events
+    are not lost when the user navigates right after acting. Payloads land
+    in a thread-safe queue drained by the recorder's own thread."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _cors(self):
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self._cors()
+            self.send_header("Access-Control-Allow-Headers", "*")
+            self.send_header("Access-Control-Allow-Methods", "POST,OPTIONS")
+            self.end_headers()
+
+        def do_POST(self):
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b""
+                q.put(json.loads(raw.decode("utf-8", "replace")))
+            except Exception:
+                pass
+            self.send_response(204)
+            self._cors()
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, srv.server_address[1]
 _RRW_PTR = Path(__file__).parent / "vendor" / "rrweb.min.js"
 RRWEB_VENDOR = Path(__file__).parent / "vendor"
 _RRWEB_START = """
@@ -192,7 +233,11 @@ class RecorderSession:
             except Exception:
                 self._tracing_started = False
         if self._collector_enabled:
-            opts = f'window.__rwClickOptions={{values:{str(self.click_values).lower()},transport:"queue"}};'
+            self._beacon_queue = queue.Queue()
+            self._collector_seen = set()
+            self._beacon_server, _beacon_port = _start_beacon_server(self._beacon_queue)
+            opts = (f'window.__rwClickOptions={{values:{str(self.click_values).lower()},'
+                    f'transport:"beacon",beacon_url:"http://127.0.0.1:{_beacon_port}/clicks"}};')
             self._collector_script = opts + _COLLECTOR
             self.context.add_init_script(self._collector_script)
         if self.rrweb:
@@ -386,6 +431,22 @@ class RecorderSession:
     def _handle_collector_payload(self, payload):
         if not isinstance(payload, dict):
             return
+        # The same event can arrive via beacon fetch, in-page queue drain
+        # and the pagehide console flush — deliver each exactly once.
+        seen = getattr(self, "_collector_seen", None)
+        if seen is None:
+            seen = self._collector_seen = set()
+        sel = payload.get("selector") if isinstance(payload.get("selector"), dict) else {}
+        point = payload.get("point") or {}
+        key = (payload.get("t"), payload.get("type"),
+               sel.get("css") or sel.get("id") or "",
+               point.get("x"), point.get("y"))
+        if key in seen:
+            return
+        seen.add(key)
+        if len(seen) > 20000:
+            seen.clear()
+            seen.add(key)
         self.writer.append_jsonl("events.jsonl", payload)
         if self.click_mode and payload.get("type") in ("click", "input", "submit", "nav", "scroll"):
             self._click_seq += 1
@@ -401,6 +462,17 @@ class RecorderSession:
         there so their clicks/inputs are captured too."""
         if not getattr(self, "_collector_enabled", False):
             return
+        beacon_q = getattr(self, "_beacon_queue", None)
+        if beacon_q is not None:
+            while True:
+                try:
+                    payload = beacon_q.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    self._handle_collector_payload(payload)
+                except Exception:
+                    pass
         try:
             if self._external and self.browser is not None:
                 contexts = list(self.browser.contexts)
@@ -549,6 +621,17 @@ class RecorderSession:
             self._drain_collector()
         except Exception:
             pass
+        _beacon_srv = getattr(self, "_beacon_server", None)
+        if _beacon_srv is not None:
+            self._beacon_server = None
+            try:
+                _beacon_srv.shutdown()
+            except Exception:
+                pass
+            try:
+                self._drain_collector()
+            except Exception:
+                pass
         try:
             snapshot = self.page.evaluate(
                 """() => ({url: location.href,
