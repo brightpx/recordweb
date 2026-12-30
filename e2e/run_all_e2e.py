@@ -157,7 +157,7 @@ def wait_pipeline(run_id, timeout=900):
     raise AssertionError(f"pipeline for {run_id} not finished within {timeout}s")
 
 
-def wait_replay_done(timeout=600):
+def wait_replay_done(timeout=600, replay_id=None):
     deadline = time.time() + timeout
     saw = False
     while time.time() < deadline:
@@ -165,6 +165,11 @@ def wait_replay_done(timeout=600):
         if st.get("replay_script_running"):
             saw = True
         elif saw:
+            return st
+        elif replay_id and st.get("replay_id") == replay_id:
+            # fast script finished before the first poll saw it running;
+            # replay_id is set synchronously at start, so a match while
+            # not running means this run already completed
             return st
         time.sleep(3)
     raise AssertionError(f"replay not done within {timeout}s")
@@ -865,6 +870,237 @@ def phase5():
     check(5, "logout best-effort", _logout)
 
 
+def phase6():
+    sys.path.insert(0, str(REPO / "src"))
+    state = load_state()
+    readonly_id = (state.get("bundles") or {}).get("readonly")
+    fixture_id = (state.get("bundles") or {}).get("fixture")
+    allow_create = os.environ.get("RW_E2E_ALLOW_CREATE_DATA") == "1"
+    allow_load = os.environ.get("RW_E2E_ALLOW_TARGET_LOAD") == "1"
+    sink_events = []
+    sink_srv = None
+
+    def _poll_api_test(test_id, timeout=600):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            r = httpx.get(f"{BASE}/api/api-tests/{test_id}", timeout=30)
+            if r.status_code == 200:
+                doc = r.json()
+                if not doc.get("running"):
+                    return doc
+            time.sleep(3)
+        raise AssertionError(f"api-test {test_id} not done in {timeout}s")
+
+    def _start_sink():
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class Sink(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                try:
+                    ln = int(self.headers.get("Content-Length") or 0)
+                    sink_events.append(json.loads(self.rfile.read(ln).decode("utf-8", "replace")))
+                except Exception:
+                    pass
+                self.send_response(200); self.end_headers()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Sink)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv, f"http://127.0.0.1:{srv.server_address[1]}/hook"
+
+    def _cases_generate():
+        assert readonly_id, "run --phase 4 first (no readonly bundle in state)"
+        r = httpx.post(f"{BASE}/api/bundles/{readonly_id}/test-cases",
+                       json={"negatives": True}, timeout=60)
+        assert r.status_code == 200, r.text[:200]
+        got = httpx.get(f"{BASE}/api/bundles/{readonly_id}/test-cases", timeout=30)
+        assert got.status_code == 200 and got.json().get("cases")
+        return f"cases={r.json().get('cases')} negatives={r.json().get('negative_cases')}"
+
+    def _gate_for_fire():
+        from recordweb.loadtest.api_runner import build_templates
+        templates = build_templates(RECORDINGS / readonly_id)
+        has_body_post = any(t["method"] not in ("GET", "HEAD") and t.get("body")
+                            for t in templates)
+        if has_body_post and not allow_create:
+            raise SkipCheck("bundle has POST templates; set RW_E2E_ALLOW_CREATE_DATA=1")
+
+    def _api_fire(mode):
+        assert readonly_id, "run --phase 4 first"
+        _gate_for_fire()
+        r = httpx.post(f"{BASE}/api/bundles/{readonly_id}/api-test",
+                       json={"mode": mode}, timeout=30)
+        assert r.status_code == 200, r.text[:200]
+        doc = _poll_api_test(r.json()["id"])
+        assert doc.get("report"), f"api-test error: {doc.get('error')}"
+        return doc
+
+    def _api_regression():
+        doc = _api_fire("regression")
+        s = doc["report"]["summary"]
+        assert s["total"] > 0
+        return f"total={s['total']} ok={s['ok']} junit_test_id={doc['id']}"
+
+    def _api_cases():
+        doc = _api_fire("cases")
+        checks = doc["report"].get("checks") or []
+        negs = [c for c in checks if c.get("kind") == "negative"]
+        if negs:
+            assert all(c["ok"] for c in negs), "negative case did not get 4xx"
+        return f"total={doc['report']['summary']['total']} negatives={len(negs)}"
+
+    def _api_junit():
+        import xml.etree.ElementTree as ET
+        doc = _api_fire("regression")
+        r = httpx.get(f"{BASE}/api/api-tests/{doc['id']}/junit", timeout=30)
+        assert r.status_code == 200, r.text[:200]
+        root = ET.fromstring(r.text)
+        assert root.tag == "testsuite"
+        return f"tests={root.get('tests')} failures={root.get('failures')}"
+
+    def _api_load():
+        if not allow_load:
+            raise SkipCheck("RW_E2E_ALLOW_TARGET_LOAD=1 not set")
+        assert readonly_id, "run --phase 4 first"
+        r = httpx.post(f"{BASE}/api/bundles/{readonly_id}/api-test",
+                       json={"mode": "load", "users": 3, "duration_s": 5}, timeout=30)
+        assert r.status_code == 200, r.text[:200]
+        doc = _poll_api_test(r.json()["id"], timeout=300)
+        s = doc["report"]["summary"]
+        if s.get("ok", 0) == 0 and s.get("error_rate", 1) > 0.9:
+            raise SkipCheck("target unreachable heuristic (ok=0, error_rate>0.9)")
+        assert s["total"] > 0 and s["error_rate"] < 0.5 and s["p95_ms"] >= s["p50_ms"]
+        return f"total={s['total']} rps={s['rps']}"
+
+    def _browser_loadtest():
+        assert fixture_id, "run --phase 1 first"
+        r = httpx.post(f"{BASE}/api/bundles/{fixture_id}/loadtest",
+                       json={"users": 2, "iterations": 1, "mode": "replay"}, timeout=30)
+        assert r.status_code == 200, r.text[:200]
+        deadline = time.time() + 600
+        while time.time() < deadline:
+            got = httpx.get(f"{BASE}/api/bundles/{fixture_id}/loadtest", timeout=30)
+            if got.status_code == 200 and got.json().get("report"):
+                s = got.json()["report"]["summary"]
+                assert s["total"] == 2 and s["ok"] == 2, f"summary={s}"
+                return f"total={s['total']} ok={s['ok']}"
+            time.sleep(3)
+        raise AssertionError("browser loadtest not done in 600s")
+
+    def _plant_golden(name, script_text):
+        gdir = RECORDINGS / "golden"
+        gdir.mkdir(parents=True, exist_ok=True)
+        (gdir / f"{name}.py").write_text(script_text, encoding="utf-8")
+        meta = {"name": name, "source_run_id": "e2e", "url": "", "note": "e2e planted",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "last_exit_code": None, "last_run_at": None,
+                "last_duration_s": None, "runs": 0}
+        (gdir / f"{name}.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    def _golden_run():
+        _plant_golden("e2e-gold", 'print("golden-ok-marker")\n')
+        try:
+            r = httpx.post(f"{BASE}/api/golden/e2e-gold/run", timeout=30)
+            assert r.status_code == 200, r.text[:200]
+            wait_replay_done(timeout=300, replay_id="golden:e2e-gold")
+            lst = httpx.get(BASE + "/api/golden", timeout=30).json()
+            entry = next((g for g in lst if g.get("name") == "e2e-gold"), None)
+            assert entry and entry.get("last_exit_code") == 0 and entry.get("runs") == 1, \
+                f"entry={entry}"
+            # secret-gated golden create probe
+            runs = RECORDINGS / "agent-runs"
+            runs.mkdir(parents=True, exist_ok=True)
+            (runs / "run-e2esecret2.json").write_text("{}", encoding="utf-8")
+            (runs / "run-e2esecret2-ai.py").write_text(
+                'password = "hunter2secret-value"\n', encoding="utf-8")
+            try:
+                bad = httpx.post(f"{BASE}/api/agent-runs/run-e2esecret2/golden",
+                                 json={}, timeout=30)
+                assert bad.status_code == 422, f"status={bad.status_code}"
+            finally:
+                (runs / "run-e2esecret2.json").unlink(missing_ok=True)
+                (runs / "run-e2esecret2-ai.py").unlink(missing_ok=True)
+            return "golden run exit0 + secret create blocked"
+        finally:
+            pass  # e2e-gold kept for the schedule check, removed there
+
+    def _wait_schedule(sid, want_statuses, timeout):
+        deadline = time.time() + timeout
+        last = None
+        while time.time() < deadline:
+            for s in httpx.get(BASE + "/api/schedules", timeout=30).json():
+                if s.get("id") == sid:
+                    last = s
+                    if s.get("last_status") in want_statuses:
+                        return s
+            time.sleep(5)
+        raise AssertionError(f"schedule {sid} did not reach {want_statuses}: {last}")
+
+    def _schedules():
+        nonlocal sink_srv
+        sink_srv, sink_url = _start_sink()
+        created = []
+        try:
+            ok = httpx.post(BASE + "/api/schedules", json={
+                "name": "e2e ok", "kind": "golden", "target": "e2e-gold",
+                "interval_minutes": 1440, "enabled": False,
+                "webhook_url": sink_url, "max_repair_attempts": 0}, timeout=30)
+            assert ok.status_code == 200, ok.text[:200]
+            created.append(ok.json()["id"])
+            r = httpx.post(f"{BASE}/api/schedules/{created[-1]}/run", timeout=30)
+            assert r.status_code == 200, r.text[:200]
+            _wait_schedule(created[-1], {"success"}, timeout=300)
+            assert any(e.get("status") == "success" for e in sink_events), \
+                f"sink events={sink_events}"
+            # broken script + auto-repair
+            _plant_golden("e2e-broken", 'print("broken")\nraise SystemExit(3)\n')
+            bad = httpx.post(BASE + "/api/schedules", json={
+                "name": "e2e broken repair", "kind": "golden", "target": "e2e-broken",
+                "interval_minutes": 1440, "enabled": False,
+                "webhook_url": sink_url, "max_repair_attempts": 1}, timeout=30)
+            assert bad.status_code == 200, bad.text[:200]
+            created.append(bad.json()["id"])
+            r2 = httpx.post(f"{BASE}/api/schedules/{created[-1]}/run", timeout=30)
+            assert r2.status_code == 200, r2.text[:200]
+            fin = _wait_schedule(created[-1], {"success", "failed"}, timeout=1200)
+            assert fin.get("last_status") == "success", \
+                f"repair did not converge: {fin.get('last_status')} {fin.get('last_detail')}"
+            return "webhook success + repair converged"
+        finally:
+            for sid in created:
+                httpx.request("DELETE", f"{BASE}/api/schedules/{sid}", timeout=30)
+            for name in ("e2e-gold", "e2e-broken"):
+                for suffix in (".py", ".json", ".replay.log"):
+                    (RECORDINGS / "golden" / f"{name}{suffix}").unlink(missing_ok=True)
+            if sink_srv is not None:
+                sink_srv.shutdown()
+                sink_srv = None
+
+    def _storage():
+        r = httpx.get(BASE + "/api/recordings/storage", timeout=120)
+        assert r.status_code == 200, r.text[:200]
+        data = r.json()
+        assert isinstance(data.get("bundles"), list) and data.get("total_bytes", 0) > 0
+        c = httpx.post(BASE + "/api/recordings/cleanup",
+                       json={"older_than_days": 3650}, timeout=60)
+        assert c.status_code == 200, c.text[:200]
+        assert c.json().get("deleted_bundles") == 0 and c.json().get("deleted_files") == 0
+        return f"bundles={len(data['bundles'])} cleanup no-op ok"
+
+    check(6, "test cases generate + list", _cases_generate)
+    check(6, "api regression (gated on POST templates)", _api_regression)
+    check(6, "api cases incl negatives (gated)", _api_cases)
+    check(6, "api junit xml", _api_junit)
+    check(6, "api load (gated)", _api_load)
+    check(6, "browser loadtest replay mode", _browser_loadtest)
+    check(6, "golden planted run + secret create blocked", _golden_run)
+    check(6, "schedules webhook + auto-repair", _schedules)
+    check(6, "storage report + cleanup no-op", _storage)
+
+
 def _not_implemented():
     raise SkipCheck("phase not implemented yet")
 
@@ -876,7 +1112,7 @@ PHASES = [
     (3, "settings and tokens", phase3),
     (4, "AI agent read-only + recording + pipeline", phase4),
     (5, "full business flow + workflow 1-4 (gated)", phase5),
-    (6, "api tests, loadtests, golden, schedules, storage", _not_implemented),
+    (6, "api tests, loadtests, golden, schedules, storage", phase6),
     (7, "resilience: busy guard, orphan restart, host guard", _not_implemented),
     (8, "report + restore + final state", _not_implemented),
 ]
