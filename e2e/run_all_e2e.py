@@ -845,7 +845,9 @@ def phase4():
         _require_not_latched()
         st = get_status()
         writer_id = st.get("agent_id") or ""
-        assert str(writer_id).endswith("-script"), f"agent_id={writer_id!r} not a writer run"
+        own_run = run_id_box.get("run_id") or (load_state().get("runs") or {}).get("readonly")
+        assert writer_id and writer_id != own_run, \
+            f"agent_id={writer_id!r} is not a pipeline (writer/repair) run"
         d = httpx.request("DELETE", f"{BASE}/api/agent-runs/{writer_id}", timeout=30)
         assert d.status_code == 200, d.text[:200]
         again = httpx.request("DELETE", f"{BASE}/api/agent-runs/{writer_id}", timeout=30)
