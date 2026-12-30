@@ -141,6 +141,53 @@ def test_collector_source_uses_queue_and_blur_flush():
     assert "sendInput" in src
 
 
+def test_collector_dedup_keeps_same_ms_scrolls_and_evicts_oldest():
+    from recordweb.recorder.playwright_recorder import RecorderSession
+
+    class _Writer:
+        def __init__(self):
+            self.rows = []
+
+        def append_jsonl(self, name, row):
+            if name == "clicks.jsonl":
+                self.rows.append(row)
+
+    rec = object.__new__(RecorderSession)
+    rec.writer = _Writer()
+    rec.click_mode = True
+    rec._start_mono = None
+    rec._click_seq = 0
+    base = {"t": 123, "type": "scroll", "scroll_x": 0, "scroll_y": 100}
+    rec._handle_collector_payload(dict(base))
+    rec._handle_collector_payload({**base, "scroll_y": 200})
+    assert len(rec.writer.rows) == 2  # same t, different scroll position: both kept
+    rec._handle_collector_payload(dict(base))
+    assert len(rec.writer.rows) == 2  # exact duplicate dropped
+    # eviction is oldest-first, not a full clear
+    rec._collector_seen = {(f"k{i}",): None for i in range(20000)}
+    rec._handle_collector_payload({"t": 999, "type": "click",
+                                    "selector": {"css": "#x"}, "point": {"x": 1, "y": 2}})
+    assert ("k0",) not in rec._collector_seen
+    assert len(rec._collector_seen) == 20000
+
+
+def test_beacon_bind_failure_falls_back_to_queue(base_url, tmp_path, monkeypatch):
+    pytest.importorskip("playwright")
+    from recordweb.recorder import playwright_recorder as pr
+
+    def _boom(q):
+        raise OSError("bind failed (test)")
+
+    monkeypatch.setattr(pr, "_start_beacon_server", _boom)
+    root = tmp_path / "fallback.record"
+    with RecorderSession(root, base_url, headed=False,
+                         profile_dir=tmp_path / "prof", click_mode=True) as rec:
+        rec.page.click("#login"); rec.page.wait_for_timeout(400)
+    clicks = read_bundle(root).jsonl("clicks.jsonl")
+    ids = {c.get("selector", {}).get("id") for c in clicks if c.get("type") == "click"}
+    assert "login" in ids
+
+
 def test_click_mode_stop_drains_queued_clicks(base_url, tmp_path):
     """Clicks made right before stop (no settle wait) must still land in
     clicks.jsonl via the collector queue drain on stop."""

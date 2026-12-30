@@ -46,7 +46,15 @@ def scan_secrets(text) -> list[dict]:
                     break
         for m in _DIGITS13_RE.finditer(line):
             if _thai_checksum_valid(m.group(0)):
-                _add("thai_id_valid", lineno, "blocking")
+                # A bare 13-digit run passes the Thai checksum ~10% of the
+                # time by chance (telemetry ids, tokens), so only block when
+                # the surrounding context looks like an ID field; otherwise
+                # downgrade to a warning.
+                ctx = line[max(0, m.start() - 80): m.end() + 80]
+                sev = "blocking" if re.search(
+                    r"(?i)thai|passport|national|id_card|เลขบัตร|บัตรประชาชน|#id\b|\"id\"|'id'|\bid\s*[:=]",
+                    ctx) else "warn"
+                _add("thai_id_valid", lineno, sev)
         if _EMAIL_RE.search(line):
             _add("email", lineno, "warn")
         if _PHONE_RE.search(line):
@@ -55,4 +63,4 @@ def scan_secrets(text) -> list[dict]:
 
 
 def blocking_findings(text) -> list[dict]:
-    return [f for f in scan_secrets(text) if f["kind"] in BLOCKING_KINDS]
+    return [f for f in scan_secrets(text) if f["severity"] == "blocking"]

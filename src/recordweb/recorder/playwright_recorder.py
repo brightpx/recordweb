@@ -9,6 +9,7 @@ user actions (collector.js) and storage state.
 import json
 import queue
 import shutil
+import sys
 import threading
 import time
 import urllib.request
@@ -258,10 +259,19 @@ class RecorderSession:
                 self._tracing_started = False
         if self._collector_enabled:
             self._beacon_queue = queue.Queue()
-            self._collector_seen = set()
-            self._beacon_server, _beacon_port = _start_beacon_server(self._beacon_queue)
-            opts = (f'window.__rwClickOptions={{values:{str(self.click_values).lower()},'
-                    f'transport:"beacon",beacon_url:"http://127.0.0.1:{_beacon_port}/clicks"}};')
+            self._collector_seen = {}
+            try:
+                self._beacon_server, _beacon_port = _start_beacon_server(self._beacon_queue)
+                opts = (f'window.__rwClickOptions={{values:{str(self.click_values).lower()},'
+                        f'transport:"beacon",beacon_url:"http://127.0.0.1:{_beacon_port}/clicks"}};')
+            except Exception as exc:
+                # Queue-only fallback: the drain thread still recovers every
+                # event except those lost with a document on fast navigation.
+                print(f"record: collector beacon unavailable ({exc}); queue-only mode",
+                      file=sys.stderr)
+                self._beacon_server = None
+                opts = (f'window.__rwClickOptions={{values:{str(self.click_values).lower()},'
+                        f'transport:"queue"}};')
             self._collector_script = opts + _COLLECTOR
             self.context.add_init_script(self._collector_script)
         if self.rrweb:
@@ -457,20 +467,23 @@ class RecorderSession:
             return
         # The same event can arrive via beacon fetch, in-page queue drain
         # and the pagehide console flush — deliver each exactly once.
+        # dict used as an insertion-ordered set for oldest-first eviction
         seen = getattr(self, "_collector_seen", None)
         if seen is None:
-            seen = self._collector_seen = set()
+            seen = self._collector_seen = {}
         sel = payload.get("selector") if isinstance(payload.get("selector"), dict) else {}
         point = payload.get("point") or {}
+        inp = payload.get("input") if isinstance(payload.get("input"), dict) else {}
         key = (payload.get("t"), payload.get("type"),
                sel.get("css") or sel.get("id") or "",
-               point.get("x"), point.get("y"))
+               point.get("x"), point.get("y"),
+               payload.get("scroll_x"), payload.get("scroll_y"),
+               inp.get("value_length"))
         if key in seen:
             return
-        seen.add(key)
-        if len(seen) > 20000:
-            seen.clear()
-            seen.add(key)
+        seen[key] = None
+        while len(seen) > 20000:
+            seen.pop(next(iter(seen)))
         self.writer.append_jsonl("events.jsonl", payload)
         if self.click_mode and payload.get("type") in ("click", "input", "submit", "nav", "scroll"):
             self._click_seq += 1

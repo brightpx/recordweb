@@ -297,7 +297,8 @@ def _fixture_server():
     import uuid as _uuid
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-    sentinel = _uuid.uuid4().hex
+    # letters-only sentinel: must not look like a Thai ID / long digit run
+    sentinel = "e2e-sentinel-plum"
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -429,7 +430,10 @@ def phase1():
                 rec.page.click("#login"); rec.page.wait_for_timeout(400)
             after = read_bundle(fixture_root).entries()
             assert len(after) > len(before), f"entries did not grow {len(before)}->{len(after)}"
-            return f"entries {len(before)}->{len(after)}"
+            seq_before = max((e.get("seq") or 0) for e in before)
+            seq_after = max((e.get("seq") or 0) for e in after)
+            assert seq_after > seq_before, f"seq did not advance {seq_before}->{seq_after}"
+            return f"entries {len(before)}->{len(after)} seq {seq_before}->{seq_after}"
 
         def _cdp_record():
             import socket
@@ -462,6 +466,15 @@ def phase1():
                     pass
             entries = read_bundle(root).entries()
             assert entries, "no entries from CDP recording"
+            cdp_types = set()
+            clicks_f = root / "clicks.jsonl"
+            if clicks_f.exists():
+                for ln in clicks_f.read_text(encoding="utf-8", errors="replace").splitlines():
+                    try:
+                        cdp_types.add(str(json.loads(ln).get("type")))
+                    except Exception:
+                        pass
+            assert "click" in cdp_types, f"cdp click types={cdp_types}"
             state = load_state()
             state.setdefault("bundles", {})["cdp"] = root.name
             save_state(state)
@@ -524,6 +537,7 @@ def phase1():
         check(1, "mitm record smoke (optional)", _mitm)
     finally:
         srv.shutdown()
+        shutil.rmtree(RECORDINGS / "e2e-tmp-profile", ignore_errors=True)
 
 
 def phase2():
@@ -586,30 +600,42 @@ def phase2():
             elif sentinel:
                 assert sentinel.encode() not in r.content, f"{fmt}: sentinel leaked"
             ok += 1
+        assert ok >= 8, f"only {ok}/{len(fmts)} formats exported cleanly"
         return f"formats ok={ok}/{len(fmts)}"
 
     def _secret_gate():
         runs = RECORDINGS / "agent-runs"
         runs.mkdir(parents=True, exist_ok=True)
-        dirty = runs / "run-e2esecret-ai.py"
-        marker = runs / "run-e2esecret.json"
+        uid = f"{os.getpid()}"
+        run_id = f"run-e2esecret{uid}"
+        dirty = runs / f"{run_id}-ai.py"
+        marker = runs / f"{run_id}.json"
+
+        def _unlink_retry(p):
+            for _ in range(5):
+                try:
+                    p.unlink(missing_ok=True)
+                    return
+                except PermissionError:
+                    time.sleep(0.5)
+
         try:
             dirty.write_text('password = "hunter2secret-value"\nprint("x")\n',
                              encoding="utf-8")
-            r = httpx.get(BASE + "/api/agent-runs/run-e2esecret/ai-script/download",
+            r = httpx.get(BASE + f"/api/agent-runs/{run_id}/ai-script/download",
                           timeout=30)
             assert r.status_code == 422, f"status={r.status_code}"
             assert "hunter2secret-value" not in r.text
             assert "password_literal" in r.text
             dirty.write_text('import os\npw = os.environ["RW_MAKER_PASSWORD"]\nprint("ok")\n',
                              encoding="utf-8")
-            r2 = httpx.get(BASE + "/api/agent-runs/run-e2esecret/ai-script/download",
+            r2 = httpx.get(BASE + f"/api/agent-runs/{run_id}/ai-script/download",
                            timeout=30)
             assert r2.status_code == 200, r2.text[:200]
             return "blocked dirty, allowed clean"
         finally:
-            for f in (dirty, marker):
-                f.unlink(missing_ok=True)
+            _unlink_retry(dirty)
+            _unlink_retry(marker)
 
     def _visual():
         try:
@@ -640,6 +666,8 @@ def phase2():
             bad = httpx.post(BASE + "/api/visual-diff",
                              json={"a": "../outside.png", "b": a_rel}, timeout=30)
             assert bad.status_code == 400, f"traversal status={bad.status_code}"
+            bad_get = httpx.get(BASE + "/api/visual-diff/%2e%2e%2fsettings", timeout=30)
+            assert bad_get.status_code == 404, f"GET traversal status={bad_get.status_code}"
             return f"ratio={diff.json().get('ratio')}"
         finally:
             for rel in (a_rel, b_rel):
@@ -708,6 +736,8 @@ def phase3():
         st = get_status()
         total = st.get("agent_tokens_total")
         assert isinstance(total, (int, float)) and total >= 0
+        if not total:
+            raise SkipCheck("no token usage recorded yet")
         model_present = bool(st.get("agent_model"))
         return f"tokens_ge_0 model_present={model_present}"
 
@@ -728,6 +758,12 @@ def phase4():
             "login maker ด้วยบัญชีเดิมจากบทสนทนา -> ไปเมนู Customer -> Customer Overview "
             "-> อ่านข้อความแสดงจำนวนรายการทั้งหมดในตาราง (เช่น '1 to 20 of N') แล้วรายงานตัวเลขนั้น "
             "ห้ามกรอกข้อมูลในฟอร์ม ห้ามกด Create/Save/Submit ใด ๆ")
+        try:
+            _data = httpx.get(BASE + "/api/agent-session/transcript", timeout=15).json()
+            _turns = _data.get("turns") if isinstance(_data, dict) else _data
+            run_id_box["turns_before"] = len(_turns) if isinstance(_turns, list) else 0
+        except Exception:
+            run_id_box["turns_before"] = 0
         r = httpx.post(BASE + "/api/agent/run", json={
             "url": "https://amc-core-dev.tbn.co.th/index.html", "task": task,
             "max_steps": 40, "headed": True, "session": "continue",
@@ -795,9 +831,15 @@ def phase4():
         data = r.json()
         turns = data.get("turns") if isinstance(data, dict) else data
         assert isinstance(turns, list) and turns, "no transcript turns"
+        before = run_id_box.get("turns_before") or 0
+        if before:
+            assert len(turns) > before, f"no new turn appended ({before}->{len(turns)})"
+        new_turns = turns[before:] if before else turns
         has_reasoning = any(
-            (t.get("reasoning") or t.get("thinking")) for t in turns if isinstance(t, dict))
-        return f"turns={len(turns)} reasoning_somewhere={has_reasoning}"
+            (t.get("reasoning") or t.get("thinking")) for t in new_turns
+            if isinstance(t, dict))
+        assert has_reasoning, "no reasoning in new turns"
+        return f"turns={len(turns)} new={len(new_turns)} reasoning=True"
 
     def _delete_writer_run():
         _require_not_latched()

@@ -2,7 +2,7 @@ import json
 
 from fastapi.testclient import TestClient
 
-from recordweb.analyzer.secret_scan import scan_secrets
+from recordweb.analyzer.secret_scan import blocking_findings, scan_secrets
 from recordweb.server.app import create_app
 
 
@@ -33,6 +33,16 @@ def test_scan_detects_password_literal_and_valid_thai_id():
     assert "hunter2secret" not in blob
     assert valid not in blob
     assert "0812345678" not in blob
+
+
+def test_thai_id_without_id_context_is_warn_only():
+    valid = _thai_id_with_check_digit("110370012345")
+    text = f'headers = {{"x-client-data": "abc{valid}xyz"}}\n'
+    finds = [f for f in scan_secrets(text) if f["kind"] == "thai_id_valid"]
+    assert finds and finds[0]["severity"] == "warn"
+    assert blocking_findings(text) == []
+    id_text = f'page.fill("#id", "{valid}")\n'
+    assert blocking_findings(id_text), "id-context thai number must block"
 
 
 def test_scan_clean_code_has_no_blocking_findings():
