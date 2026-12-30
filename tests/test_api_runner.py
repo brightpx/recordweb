@@ -57,6 +57,16 @@ def test_api_regression_with_mock_transport(tmp_path):
     assert all(re.search(r"\b0\d{9}\b", b) for b in seen)
 
 
+def test_api_regression_safe_only_skips_mutating(tmp_path):
+    root = _make_bundle(tmp_path)
+    seen = []
+    report = run_api_checks(root, mode="regression", safe_only=True,
+                            transport=httpx.MockTransport(_handler(seen)))
+    # only the GET template runs; the POST orders template is excluded
+    assert report["summary"]["total"] == 1
+    assert seen == []
+
+
 def test_api_cases_include_negative(tmp_path):
     root = _make_bundle(tmp_path)
     doc = generate_cases(root)

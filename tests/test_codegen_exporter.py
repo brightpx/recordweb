@@ -108,6 +108,52 @@ def test_codegen_skips_duplicate_nav_and_submit(tmp_path):
     assert code.count("goto") == 1
 
 
+def test_offline_locator_report_grounds_actions_in_snapshots(tmp_path):
+    from recordweb.exporter.codegen import offline_locator_report
+
+    bundle = _write_clicks(tmp_path, [
+        _ev(1, "nav", url="https://ex.test/login"),
+        _ev(2, "click", selector={"tag": "button", "text": "SIGN IN",
+                                  "css": "#btn", "role": "button",
+                                  "ariaLabel": "SIGN IN"},
+            point={"x": 1, "y": 2}),
+        _ev(3, "input", selector={"tag": "input", "type": "password",
+                                  "css": "#pw", "role": "textbox", "label": "Password"},
+            input={"value": None, "value_length": 9, "field_type": "password"}),
+    ])
+    dom = bundle / "dom"
+    dom.mkdir()
+    (dom / "0001.html").write_text(
+        "<html><body><form><label for='pw'>Password</label>"
+        "<input id='pw' type='password'>"
+        "<button id='btn'>SIGN IN</button></form></body></html>",
+        encoding="utf-8")
+    report = offline_locator_report(bundle)
+    assert report["available"] is True
+    assert report["verified"] is True
+    assert len(report["actions"]) == 2
+    assert all(a["grounded"] for a in report["actions"])
+
+
+def test_offline_locator_report_detects_missing_element(tmp_path):
+    from recordweb.exporter.codegen import offline_locator_report
+
+    bundle = _write_clicks(tmp_path, [
+        _ev(1, "nav", url="https://ex.test/login"),
+        _ev(2, "click", selector={"tag": "button", "text": "NOPE",
+                                  "css": "#missing", "role": "button",
+                                  "ariaLabel": "NOPE"},
+            point={"x": 1, "y": 2}),
+    ])
+    dom = bundle / "dom"
+    dom.mkdir()
+    (dom / "0001.html").write_text("<html><body><p>hi</p></body></html>",
+                                   encoding="utf-8")
+    report = offline_locator_report(bundle)
+    assert report["available"] is True
+    assert report["verified"] is False
+
+
 def test_codegen_returns_empty_when_too_few_actions(tmp_path):
     bundle = _write_clicks(tmp_path, [_ev(1, "nav", url="https://ex.test/")])
     assert generate_codegen_script(bundle) == ""
