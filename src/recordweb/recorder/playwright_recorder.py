@@ -192,8 +192,9 @@ class RecorderSession:
             except Exception:
                 self._tracing_started = False
         if self._collector_enabled:
-            opts = f"window.__rwClickOptions={{values:{str(self.click_values).lower()}}};"
-            self.context.add_init_script(opts + _COLLECTOR)
+            opts = f'window.__rwClickOptions={{values:{str(self.click_values).lower()},transport:"queue"}};'
+            self._collector_script = opts + _COLLECTOR
+            self.context.add_init_script(self._collector_script)
         if self.rrweb:
             if not _RRW_PTR.exists():
                 raise FileNotFoundError(f"rrweb vendor bundle missing: {_RRW_PTR}")
@@ -375,18 +376,86 @@ class RecorderSession:
         if text.startswith("__RW__"):
             try:
                 payload = json.loads(text[len("__RW__"):])
-                self.writer.append_jsonl("events.jsonl", payload)
-                if self.click_mode and payload.get("type") in ("click", "input", "submit", "nav", "scroll"):
-                    self._click_seq += 1
-                    row = {k: v for k, v in payload.items() if k != "t"}
-                    row["seq"] = self._click_seq
-                    row["t_offset_ms"] = int((time.monotonic() - self._start_mono) * 1000) if self._start_mono else 0
-                    self.writer.append_jsonl("clicks.jsonl", row)
+                self._handle_collector_payload(payload)
                 return
             except Exception:
                 pass
         self.writer.append_jsonl("console.jsonl",
                                   {"type": msg.type, "text": text, "location": str(msg.location)})
+
+    def _handle_collector_payload(self, payload):
+        if not isinstance(payload, dict):
+            return
+        self.writer.append_jsonl("events.jsonl", payload)
+        if self.click_mode and payload.get("type") in ("click", "input", "submit", "nav", "scroll"):
+            self._click_seq += 1
+            row = {k: v for k, v in payload.items() if k != "t"}
+            row["seq"] = self._click_seq
+            row["t_offset_ms"] = int((time.monotonic() - self._start_mono) * 1000) if self._start_mono else 0
+            self.writer.append_jsonl("clicks.jsonl", row)
+
+    def _drain_collector(self):
+        """Pull queued collector events (window.__rwQueue) out of every
+        page/frame — including pages the agent opened in other contexts on
+        the same browser — binding late pages and installing the collector
+        there so their clicks/inputs are captured too."""
+        if not getattr(self, "_collector_enabled", False):
+            return
+        try:
+            if self._external and self.browser is not None:
+                contexts = list(self.browser.contexts)
+            elif self.context is not None:
+                contexts = [self.context]
+            else:
+                return
+        except Exception:
+            return
+        collector_script = getattr(self, "_collector_script", "") or _COLLECTOR
+        seen_ctx = getattr(self, "_collector_contexts", None)
+        if seen_ctx is None:
+            seen_ctx = self._collector_contexts = set()
+        seen_frames = getattr(self, "_collector_frames", None)
+        if seen_frames is None:
+            seen_frames = self._collector_frames = set()
+        for ctx in contexts:
+            if id(ctx) not in seen_ctx:
+                try:
+                    ctx.add_init_script(collector_script)
+                except Exception:
+                    pass
+                seen_ctx.add(id(ctx))
+            try:
+                pages = list(ctx.pages)
+            except Exception:
+                continue
+            for page in pages:
+                if id(page) not in self._bound_pages:
+                    try:
+                        self._bind_page(page)
+                    except Exception:
+                        pass
+                try:
+                    frames = list(page.frames)
+                except Exception:
+                    continue
+                for frame in frames:
+                    if id(frame) not in seen_frames:
+                        seen_frames.add(id(frame))
+                        try:
+                            frame.evaluate(collector_script)
+                        except Exception:
+                            pass
+                    try:
+                        payloads = frame.evaluate(
+                            "() => (window.__rwQueue ? "
+                            "window.__rwQueue.splice(0, window.__rwQueue.length) : [])")
+                    except Exception:
+                        continue
+                    for payload in payloads or []:
+                        try:
+                            self._handle_collector_payload(payload)
+                        except Exception:
+                            pass
 
     def _on_ws(self, ws):
         def record(direction, frame):
@@ -443,6 +512,7 @@ class RecorderSession:
                     continue
             if not pumped:
                 break
+            self._drain_collector()
 
     def request_stop(self):
         (self.root / "STOP").write_text("stop", encoding="utf-8")
@@ -475,6 +545,10 @@ class RecorderSession:
             return
         self.stopped = True
         self._flush_pending()
+        try:
+            self._drain_collector()
+        except Exception:
+            pass
         try:
             snapshot = self.page.evaluate(
                 """() => ({url: location.href,

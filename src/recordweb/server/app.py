@@ -3,6 +3,7 @@ import copy
 import json
 import os
 import re
+import httpx
 import shutil
 import subprocess
 import sys
@@ -27,6 +28,9 @@ from recordweb.agent.presets import (
 from recordweb.analyzer.catalog import build_catalog
 from recordweb.analyzer.redact import redact_entry, redact_text
 from recordweb.analyzer.secret_scan import scan_secrets
+from recordweb.analyzer.visual_diff import compare_images
+from recordweb.loadtest.api_runner import generate_cases, run_api_checks, to_junit
+from recordweb.loadtest.runner import run_loadtest
 from recordweb.analyzer.variables import find_variables
 from recordweb.bundle.reader import read_bundle
 from recordweb.exporter.render import render_export
@@ -74,6 +78,43 @@ class GoldenCreate(BaseModel):
 
 class CleanupRequest(BaseModel):
     older_than_days: int = 30
+
+
+class ApiTestRequest(BaseModel):
+    mode: str = "regression"  # regression | load | cases
+    users: int = 3
+    duration_s: float = 10
+    base_url: str = ""
+
+
+class TestCasesRequest(BaseModel):
+    negatives: bool = True
+
+
+class VisualDiffRequest(BaseModel):
+    a: str = ""
+    b: str = ""
+
+
+class LoadtestRequest(BaseModel):
+    users: int = 3
+    iterations: int = 2
+    mode: str = "replay"  # replay | live
+    speed: float = 1.0
+    url: str = ""
+
+
+class ScheduleCreate(BaseModel):
+    name: str = ""
+    kind: str = ""  # golden | agent
+    target: str = ""
+    url: str = ""
+    task: str = ""
+    interval_minutes: int = 60
+    enabled: bool = True
+    webhook_url: str = ""
+    max_repair_attempts: int = 1
+    max_steps: int = 100
 
 
 class SettingsUpdate(BaseModel):
@@ -295,6 +336,40 @@ def _path_size_and_mtime(p: Path):
     return total, latest
 
 
+def _schedule_due(sched: dict, now_ts: float) -> bool:
+    if not sched.get("enabled", True):
+        return False
+    last = sched.get("last_run_at")
+    if not last:
+        return True
+    try:
+        return now_ts - float(last) >= float(sched.get("interval_minutes") or 60) * 60
+    except Exception:
+        return True
+
+
+def _schedule_notify_payload(sched: dict, status: str, detail: str = "",
+                             exit_code=None) -> dict:
+    return {
+        "schedule_id": sched.get("id"), "name": sched.get("name"),
+        "kind": sched.get("kind"), "target": sched.get("target"),
+        "status": status, "exit_code": exit_code,
+        "detail": str(detail)[:300],
+        "at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def _repair_task(golden_name: str, script_path: str, log_tail: str) -> str:
+    tail = re.sub(r"\d{4,}", "<digits>", log_tail or "")[-1500:]
+    return (
+        f"สคริปต์ทอง {golden_name} รันไม่สำเร็จ ให้แก้ไฟล์ {script_path} โดยตรง "
+        "(อ่านไฟล์สคริปต์และ replay log ล่าสุดที่ recordings/golden ข้างเคียงได้) "
+        "เพื่อแก้สาเหตุที่พัง ห้ามเปลี่ยนพฤติกรรมอื่นของสคริปต์ ห้ามสร้าง/ลบข้อมูลรายการอื่นในระบบ "
+        "หลังแก้ให้รันไฟล์สคริปต์ซ้ำหนึ่งครั้งเพื่อยืนยัน และรายงานว่าพังตรงไหนและแก้อะไร\n"
+        f"--- replay log ท้ายไฟล์ (ค่าตัวเลขถูกตัดแล้ว) ---\n{tail}"
+    )
+
+
 def _bundle_clicks_summary(bundle_dir, limit: int = 120) -> str:
     """Compact, value-free summary of a recorded bundle's clicks for the
     AI script writer: sequences + selectors only. Typed input values are
@@ -306,6 +381,11 @@ def _bundle_clicks_summary(bundle_dir, limit: int = 120) -> str:
 
     def _clean(text) -> str:
         return re.sub(r"\d{4,}", "<digits>", str(text))[:110]
+
+    def _sel_text(sel) -> str:
+        if isinstance(sel, dict):
+            return sel.get("css") or sel.get("text") or sel.get("id") or sel.get("tag") or ""
+        return sel or ""
 
     try:
         raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -333,9 +413,9 @@ def _bundle_clicks_summary(bundle_dir, limit: int = 120) -> str:
         elif etype == "input":
             val = ev.get("input")
             vlen = len(str(val)) if isinstance(val, str) else 0
-            lines.append(f"input sel={_clean(sel or '')} (value {vlen} chars, redacted)")
+            lines.append(f"input sel={_clean(_sel_text(sel))} (value {vlen} chars, redacted)")
         elif sel:
-            lines.append(f"{etype} sel={_clean(sel)}")
+            lines.append(f"{etype} sel={_clean(_sel_text(sel))}")
         else:
             lines.append(etype)
     if total == 0:
@@ -935,6 +1015,16 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
 
     def _replay_active() -> bool:
         return bool(state.get("replay_active")) or _replay_proc() is not None
+
+    def _busy_for_background() -> bool:
+        rec = state.get("recorder")
+        return bool(
+            (rec is not None and rec.poll() is None)
+            or _scan_proc() is not None
+            or _agent_proc() is not None
+            or _replay_active()
+            or (state.get("api_test") or {}).get("running")
+            or (state.get("loadtest") or {}).get("running"))
 
     def _replay_log_tail(max_lines: int = 25) -> str:
         lp = state.get("replay_log")
@@ -2018,6 +2108,419 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
             raise HTTPException(404, "golden script not found")
         return {"deleted": True, "id": name}
 
+    # ── API tests / browser loadtest / test cases / visual diff ──
+    @app.post("/api/bundles/{bundle_id}/api-test")
+    def api_test_start(bundle_id: str, body: ApiTestRequest):
+        get_bundle(bundle_id)
+        mode = (body.mode or "regression").strip().lower()
+        if mode not in ("regression", "load", "cases"):
+            raise HTTPException(400, "mode must be regression|load|cases")
+        if _busy_for_background():
+            raise HTTPException(409, "another background job is already running")
+        test_id = "api-" + uuid.uuid4().hex[:8]
+        state["api_test"] = {"id": test_id, "bundle_id": bundle_id, "mode": mode,
+                             "running": True, "report": None, "error": ""}
+
+        def _run():
+            try:
+                report = run_api_checks(
+                    recordings / bundle_id, mode=mode,
+                    users=int(body.users or 3),
+                    duration_s=float(body.duration_s or 10),
+                    base_url=(body.base_url or "").strip() or None)
+                doc = {"id": test_id, "bundle_id": bundle_id, "mode": mode,
+                       "running": False, "error": "", "report": report}
+                out_dir = recordings / "api-tests"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / f"{test_id}.json").write_text(
+                    json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+                state["api_test"] = {"id": test_id, "bundle_id": bundle_id,
+                                     "mode": mode, "running": False,
+                                     "report": report, "error": ""}
+            except Exception as exc:
+                state["api_test"] = {"id": test_id, "bundle_id": bundle_id,
+                                     "mode": mode, "running": False,
+                                     "report": None, "error": str(exc)[:300]}
+
+        threading.Thread(target=_run, daemon=True).start()
+        return {"started": True, "id": test_id, "mode": mode}
+
+    def _api_test_doc(test_id: str):
+        cur = state.get("api_test") or {}
+        if cur.get("id") == test_id:
+            return {"id": test_id, "bundle_id": cur.get("bundle_id"),
+                    "mode": cur.get("mode"), "running": bool(cur.get("running")),
+                    "report": cur.get("report"), "error": cur.get("error") or ""}
+        f = recordings / "api-tests" / f"{test_id}.json"
+        if f.is_file():
+            try:
+                return json.loads(f.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        return None
+
+    @app.get("/api/api-tests/{test_id}")
+    def api_test_get(test_id: str):
+        doc = _api_test_doc(test_id)
+        if doc is None:
+            raise HTTPException(404, "api test not found")
+        return doc
+
+    @app.get("/api/api-tests/{test_id}/junit")
+    def api_test_junit(test_id: str):
+        doc = _api_test_doc(test_id)
+        if doc is None:
+            raise HTTPException(404, "api test not found")
+        if doc.get("running") or not doc.get("report"):
+            raise HTTPException(409, "api test still running or failed")
+        return Response(
+            content=to_junit(doc["report"], suite_name=f"api-{doc.get('bundle_id')}"),
+            media_type="application/xml")
+
+    @app.post("/api/bundles/{bundle_id}/test-cases")
+    def test_cases_generate(bundle_id: str, body: TestCasesRequest):
+        get_bundle(bundle_id)
+        doc = generate_cases(recordings / bundle_id, negatives=bool(body.negatives))
+        out_dir = recordings / "test-cases" / bundle_id
+        out_dir.mkdir(parents=True, exist_ok=True)
+        payload = {"bundle_id": bundle_id, **doc}
+        (out_dir / "cases.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        neg = sum(1 for c in doc["cases"] if c["kind"] == "negative")
+        return {"bundle_id": bundle_id, "cases": len(doc["cases"]),
+                "negative_cases": neg, "datasets": len(doc["datasets"])}
+
+    @app.get("/api/bundles/{bundle_id}/test-cases")
+    def test_cases_get(bundle_id: str):
+        get_bundle(bundle_id)
+        f = recordings / "test-cases" / bundle_id / "cases.json"
+        if not f.is_file():
+            raise HTTPException(404, "no test cases generated for this bundle")
+        return json.loads(f.read_text(encoding="utf-8"))
+
+    @app.post("/api/bundles/{bundle_id}/loadtest")
+    def loadtest_start(bundle_id: str, body: LoadtestRequest):
+        get_bundle(bundle_id)
+        if _busy_for_background():
+            raise HTTPException(409, "another background job is already running")
+        state["loadtest"] = {"bundle_id": bundle_id, "running": True,
+                             "report": None, "error": ""}
+
+        def _run():
+            try:
+                report = run_loadtest(
+                    recordings / bundle_id, users=int(body.users or 3),
+                    iterations=int(body.iterations or 2),
+                    mode=(body.mode or "replay").strip().lower(),
+                    speed=float(body.speed or 1),
+                    url=(body.url or "").strip() or None)
+                doc = {"bundle_id": bundle_id, "running": False,
+                       "error": "", "report": report}
+                out_dir = recordings / "loadtests"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / f"{bundle_id}.json").write_text(
+                    json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+                state["loadtest"] = {"bundle_id": bundle_id, "running": False,
+                                     "report": report, "error": ""}
+            except Exception as exc:
+                state["loadtest"] = {"bundle_id": bundle_id, "running": False,
+                                     "report": None, "error": str(exc)[:300]}
+
+        threading.Thread(target=_run, daemon=True).start()
+        return {"started": True, "bundle_id": bundle_id}
+
+    @app.get("/api/bundles/{bundle_id}/loadtest")
+    def loadtest_get(bundle_id: str):
+        cur = state.get("loadtest") or {}
+        if cur.get("bundle_id") == bundle_id:
+            return {"bundle_id": bundle_id, "running": bool(cur.get("running")),
+                    "report": cur.get("report"), "error": cur.get("error") or ""}
+        f = recordings / "loadtests" / f"{bundle_id}.json"
+        if f.is_file():
+            try:
+                return json.loads(f.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        raise HTTPException(404, "no loadtest report for this bundle")
+
+    @app.post("/api/visual-diff")
+    def visual_diff(body: VisualDiffRequest):
+        root = recordings.resolve()
+
+        def _resolve(rel):
+            rel = (rel or "").strip()
+            if not rel:
+                raise HTTPException(400, "image path required")
+            p = (recordings / rel).resolve()
+            if root not in p.parents and p != root:
+                raise HTTPException(400, "path outside recordings")
+            if not p.is_file():
+                raise HTTPException(404, "image not found")
+            return p
+
+        a = _resolve(body.a)
+        b = _resolve(body.b)
+        diff_id = "diff-" + uuid.uuid4().hex[:8]
+        out_dir = recordings / "visual-diff"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        result = compare_images(a, b, out_diff=out_dir / f"{diff_id}.png")
+        return {**result, "diff": f"visual-diff/{diff_id}.png"}
+
+    # ── Schedules (bots): golden reruns / agent tasks on an interval ──
+    def _schedules_path() -> Path:
+        return recordings / "schedules.json"
+
+    def _load_schedules():
+        try:
+            data = json.loads(_schedules_path().read_text(encoding="utf-8"))
+        except Exception:
+            return []
+        return data if isinstance(data, list) else []
+
+    def _save_schedules(items) -> None:
+        _schedules_path().write_text(
+            json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def _schedule_by_id(sid: str):
+        for s in _load_schedules():
+            if s.get("id") == sid:
+                return s
+        return None
+
+    def _touch_schedule(sid: str, **fields) -> None:
+        items = _load_schedules()
+        for s in items:
+            if s.get("id") == sid:
+                s.update(fields)
+                break
+        _save_schedules(items)
+
+    def _notify_schedule(sched: dict, status: str, detail: str = "",
+                         exit_code=None) -> None:
+        url = (sched.get("webhook_url") or "").strip()
+        if not url:
+            return
+        try:
+            httpx.post(url, json=_schedule_notify_payload(
+                sched, status, detail, exit_code), timeout=10)
+        except Exception:
+            pass
+
+    def _finish_schedule(sid: str, status: str, detail: str = "",
+                         exit_code=None) -> None:
+        sched = _schedule_by_id(sid) or {"id": sid}
+        _touch_schedule(sid, last_status=status, last_detail=str(detail)[:300],
+                        last_exit_code=exit_code,
+                        last_finished_at=datetime.now(timezone.utc).isoformat())
+        _notify_schedule(sched, status, detail, exit_code)
+
+    def _schedule_golden_done(sid: str, name: str, attempts_used: int = 0):
+        def _done(rc, dur):
+            meta = _read_golden_meta(name)
+            if meta:
+                meta["last_exit_code"] = rc
+                meta["last_duration_s"] = round(dur, 1)
+                meta["last_run_at"] = datetime.now(timezone.utc).isoformat()
+                meta["runs"] = int(meta.get("runs") or 0) + 1
+                _write_golden_meta(meta)
+            if rc == 0:
+                _finish_schedule(sid, "success", f"exit 0 in {round(dur, 1)}s",
+                                 exit_code=0)
+            else:
+                sched = _schedule_by_id(sid) or {}
+                if attempts_used < int(sched.get("max_repair_attempts") or 0):
+                    _schedule_start_repair(sid, name, attempts_used + 1)
+                else:
+                    _finish_schedule(sid, "failed", f"exit {rc}", exit_code=rc)
+        return _done
+
+    def _schedule_start_repair(sid: str, name: str, attempt: int) -> None:
+        sched = _schedule_by_id(sid) or {}
+        script = recordings / "golden" / f"{name}.py"
+        log_path = recordings / "golden" / f"{name}.replay.log"
+        tail = ""
+        try:
+            tail = "\n".join(log_path.read_text(
+                encoding="utf-8", errors="replace").splitlines()[-30:])
+        except Exception:
+            pass
+        task = _repair_task(name, str(script), tail)
+        run_id = ("run-" + datetime.now().strftime("%Y%m%d-%H%M%S")
+                  + "-" + uuid.uuid4().hex[:6] + "-repair")
+        provider = _current_provider()
+        saved = str(_load_settings(recordings).get("opencode_go_model") or "").strip()
+        model = saved if (provider in ("opencode-go", "opencode") and saved) else None
+        effort = "low" if provider in ("opencode-go", "opencode", "openai") else None
+        url = str(sched.get("url") or "")
+        proc = _spawn_agent(recordings, run_id, url, task, 30, False, model,
+                            resume=True, reasoning_effort=effort,
+                            keep_browser_open=False)
+        pending = state.setdefault("_sched_pending", {})
+        pending[sid] = {"kind": "repair", "golden": name,
+                        "attempts": attempt, "proc": proc}
+        state["agent_proc"] = proc
+        state["agent_id"] = run_id
+        state["agent_url"] = url
+        state["agent_task"] = "ซ่อมสคริปต์ทอง " + name
+        state["agent_out"] = str(recordings / "agent-runs" / f"{run_id}.json")
+        state["agent_log"] = str(recordings / "agent-runs" / f"{run_id}.log")
+        _touch_schedule(sid, last_status=f"repairing:{attempt}")
+
+    def _schedule_execute(sched: dict) -> bool:
+        sid = sched.get("id")
+        if _busy_for_background():
+            return False
+        kind = sched.get("kind")
+        now = time.time()
+        if kind == "golden":
+            name = sched.get("target") or ""
+            script = recordings / "golden" / f"{name}.py"
+            if not _golden_name_ok(name) or not script.is_file():
+                _touch_schedule(sid, last_run_at=now)
+                _finish_schedule(sid, "failed", "golden script not found")
+                return True
+            _touch_schedule(sid, last_run_at=now, last_status="running",
+                            last_detail="", last_exit_code=None)
+            _start_script_replay(
+                script, recordings / "golden" / f"{name}.replay.log",
+                f"golden:{name}", 1, _golden_dir(),
+                on_done=_schedule_golden_done(sid, name, 0))
+            return True
+        if kind == "agent":
+            task = (sched.get("task") or "").strip()
+            if not task:
+                _touch_schedule(sid, last_run_at=now)
+                _finish_schedule(sid, "failed", "agent task is empty")
+                return True
+            run_id = ("run-" + datetime.now().strftime("%Y%m%d-%H%M%S")
+                      + "-" + uuid.uuid4().hex[:6])
+            provider = _current_provider()
+            saved = str(_load_settings(recordings).get("opencode_go_model") or "").strip()
+            model = saved if (provider in ("opencode-go", "opencode") and saved) else None
+            saved_effort = str(_load_settings(recordings).get("reasoning_effort") or "").strip().lower()
+            effort = saved_effort if saved_effort in _REASONING_EFFORTS else None
+            url = str(sched.get("url") or "")
+            proc = _spawn_agent(recordings, run_id, url, task,
+                                int(sched.get("max_steps") or 100), False, model,
+                                resume=False, reasoning_effort=effort,
+                                keep_browser_open=False)
+            pending = state.setdefault("_sched_pending", {})
+            pending[sid] = {"kind": "agent", "run_id": run_id, "proc": proc}
+            state["agent_proc"] = proc
+            state["agent_id"] = run_id
+            state["agent_url"] = url
+            state["agent_task"] = task[:120]
+            state["agent_out"] = str(recordings / "agent-runs" / f"{run_id}.json")
+            state["agent_log"] = str(recordings / "agent-runs" / f"{run_id}.log")
+            _touch_schedule(sid, last_run_at=now, last_status="running",
+                            last_detail="", last_exit_code=None)
+            return True
+        return False
+
+    def _schedule_tick() -> None:
+        pending = state.get("_sched_pending") or {}
+        for sid, info in list(pending.items()):
+            proc = info.get("proc")
+            if proc is not None:
+                try:
+                    if proc.poll() is None:
+                        continue
+                except Exception:
+                    pass
+            del pending[sid]
+            if info.get("kind") == "repair":
+                name = info.get("golden")
+                attempts = int(info.get("attempts") or 1)
+                script = recordings / "golden" / f"{name}.py"
+                if script.is_file() and not _busy_for_background():
+                    _touch_schedule(sid, last_status="running")
+                    _start_script_replay(
+                        script, recordings / "golden" / f"{name}.replay.log",
+                        f"golden:{name}", 1, _golden_dir(),
+                        on_done=_schedule_golden_done(sid, name, attempts))
+                else:
+                    _finish_schedule(sid, "failed", "repair rerun unavailable")
+            elif info.get("kind") == "agent":
+                result = None
+                try:
+                    result = json.loads((recordings / "agent-runs"
+                                         / f"{info.get('run_id')}.json").read_text(
+                                             encoding="utf-8"))
+                except Exception:
+                    pass
+                ok = isinstance(result, dict) and bool(result.get("successful"))
+                _finish_schedule(sid, "success" if ok else "failed",
+                                 "agent run finished" if ok else "agent run not successful",
+                                 exit_code=0 if ok else 1)
+        if _busy_for_background():
+            return
+        now = time.time()
+        for sched in _load_schedules():
+            if _schedule_due(sched, now):
+                _schedule_execute(sched)
+                break
+
+    def _schedule_watch_loop() -> None:
+        while True:
+            time.sleep(5)
+            try:
+                _schedule_tick()
+            except Exception:
+                pass
+
+    @app.get("/api/schedules")
+    def schedules_list():
+        return _load_schedules()
+
+    @app.post("/api/schedules")
+    def schedule_create(body: ScheduleCreate):
+        kind = (body.kind or "").strip().lower()
+        if kind not in ("golden", "agent"):
+            raise HTTPException(400, "kind must be golden|agent")
+        target = (body.target or "").strip()
+        task = (body.task or "").strip()
+        if kind == "golden" and not _golden_name_ok(target):
+            raise HTTPException(400, "invalid golden target")
+        if kind == "agent" and not task:
+            raise HTTPException(400, "agent task is required")
+        item = {
+            "id": "sched-" + uuid.uuid4().hex[:8],
+            "name": (body.name or target or "schedule").strip()[:80],
+            "kind": kind, "target": target,
+            "url": (body.url or "").strip(), "task": task,
+            "interval_minutes": min(max(int(body.interval_minutes or 60), 1), 10080),
+            "enabled": bool(body.enabled),
+            "webhook_url": (body.webhook_url or "").strip(),
+            "max_repair_attempts": min(max(int(body.max_repair_attempts or 0), 0), 5),
+            "max_steps": min(max(int(body.max_steps or 100), 1), 300),
+            "last_run_at": None, "last_status": "", "last_detail": "",
+            "last_exit_code": None, "last_finished_at": None,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        items = _load_schedules()
+        items.append(item)
+        _save_schedules(items)
+        return item
+
+    @app.post("/api/schedules/{sid}/run")
+    def schedule_run(sid: str):
+        sched = _schedule_by_id(sid)
+        if sched is None:
+            raise HTTPException(404, "schedule not found")
+        _clear_waiting_agent()
+        if not _schedule_execute(sched):
+            raise HTTPException(409, "another background job is already running")
+        return {"started": True, "id": sid}
+
+    @app.delete("/api/schedules/{sid}")
+    def schedule_delete(sid: str):
+        items = _load_schedules()
+        kept = [s for s in items if s.get("id") != sid]
+        if len(kept) == len(items):
+            raise HTTPException(404, "schedule not found")
+        _save_schedules(kept)
+        return {"deleted": True, "id": sid}
+
     @app.get("/api/recordings/storage")
     def recordings_storage():
         bundles = []
@@ -2350,6 +2853,12 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
                                     daemon=True, name="auto-pipeline-watcher")
         _watcher.start()
         globals()["_PIPELINE_WATCHER_THREAD"] = _watcher
+    _sched_watcher = globals().get("_SCHEDULE_WATCHER_THREAD")
+    if _sched_watcher is None or not _sched_watcher.is_alive():
+        _sched_watcher = threading.Thread(target=_schedule_watch_loop,
+                                          daemon=True, name="schedule-watcher")
+        _sched_watcher.start()
+        globals()["_SCHEDULE_WATCHER_THREAD"] = _sched_watcher
     return app
 
 

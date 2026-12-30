@@ -129,3 +129,27 @@ def test_mitm_click_beacon_writes_clicks(tmp_path):
     assert addon.handle_click_beacon(Flow()) is True
     rows = (tmp_path / "mitm-clicks.record" / "clicks.jsonl").read_text(encoding="utf-8").splitlines()
     assert len(rows) == 1 and '"#login"' in rows[0]
+
+
+def test_collector_source_uses_queue_and_blur_flush():
+    from pathlib import Path
+
+    src = (Path(__file__).parent.parent / "src/recordweb/recorder/collector.js").read_text(
+        encoding="utf-8")
+    assert "__rwQueue" in src
+    assert '"blur"' in src
+    assert "sendInput" in src
+
+
+def test_click_mode_stop_drains_queued_clicks(base_url, tmp_path):
+    """Clicks made right before stop (no settle wait) must still land in
+    clicks.jsonl via the collector queue drain on stop."""
+    pytest.importorskip("playwright")
+    root = tmp_path / "drain.record"
+    with RecorderSession(root, base_url, headed=False,
+                         profile_dir=tmp_path / "prof", click_mode=True) as rec:
+        rec.page.click("#login")
+        rec.page.click("#seats")
+    clicks = read_bundle(root).jsonl("clicks.jsonl")
+    got = {c.get("selector", {}).get("id") for c in clicks if c.get("type") == "click"}
+    assert "login" in got and "seats" in got

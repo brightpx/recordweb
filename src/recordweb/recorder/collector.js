@@ -20,7 +20,13 @@
           method: "POST", body: JSON.stringify(payload), keepalive: true,
         }).catch(() => {});
       } else {
-        console.log("__RW__" + JSON.stringify(payload));
+        (window.__rwQueue = window.__rwQueue || []).push(payload);
+        if (window.__rwQueue.length > 1000) {
+          window.__rwQueue.splice(0, window.__rwQueue.length - 1000);
+        }
+        if (opts.transport !== "queue") {
+          console.log("__RW__" + JSON.stringify(payload));
+        }
       }
     } catch (e) {}
   };
@@ -62,20 +68,34 @@
            point: { x: Math.round(e.clientX), y: Math.round(e.clientY) } });
   }, true);
   const inputTimers = new Map();
+  const sendInput = (el) => {
+    const sensitive = el.type === "password"
+      || /(cc-|credit|card|cvv|otp)/i.test(el.autocomplete || "");
+    const value = (opts.values && !sensitive) ? el.value : null;
+    send({ type: "input", selector: describe(el),
+           input: { value, value_length: (el.value || "").length, field_type: el.type },
+           point: { x: Math.round(el.getBoundingClientRect().left + el.getBoundingClientRect().width / 2),
+                    y: Math.round(el.getBoundingClientRect().top + el.getBoundingClientRect().height / 2) } });
+  };
   document.addEventListener("input", (e) => {
     const el = e.target;
     if (!(el instanceof Element)) return;
     const key = cssFor(el) || el.id || "field";
     clearTimeout(inputTimers.get(key));
     inputTimers.set(key, setTimeout(() => {
-      const sensitive = el.type === "password"
-        || /(cc-|credit|card|cvv|otp)/i.test(el.autocomplete || "");
-      const value = (opts.values && !sensitive) ? el.value : null;
-      send({ type: "input", selector: describe(el),
-             input: { value, value_length: (el.value || "").length, field_type: el.type },
-             point: { x: Math.round(el.getBoundingClientRect().left + el.getBoundingClientRect().width / 2),
-                      y: Math.round(el.getBoundingClientRect().top + el.getBoundingClientRect().height / 2) } });
+      inputTimers.delete(key);
+      sendInput(el);
     }, 500));
+  }, true);
+  document.addEventListener("blur", (e) => {
+    const el = e.target;
+    if (!(el instanceof Element)) return;
+    const key = cssFor(el) || el.id || "field";
+    if (inputTimers.has(key)) {
+      clearTimeout(inputTimers.get(key));
+      inputTimers.delete(key);
+      sendInput(el);
+    }
   }, true);
   document.addEventListener("submit", (e) => send({ type: "submit", selector: describe(e.target) }), true);
   window.addEventListener("popstate", () => send({ type: "nav", url: location.href }));

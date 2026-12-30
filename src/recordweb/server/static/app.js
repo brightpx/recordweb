@@ -543,6 +543,69 @@ function renderExports() {
     a.className = "btn ghost"; a.href = exportHref(fmt); a.textContent = label; a.download = "";
     bar.append(a);
   }
+  const startApiTest = async (mode, extra, btn) => {
+    setBusy(btn, true, "กำลังเริ่ม…");
+    try {
+      const r = await apiFetch(`/api/bundles/${current}/api-test`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode, ...(extra || {}) }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.id) { toast("เริ่ม API test ไม่สำเร็จ: " + JSON.stringify(d)); return; }
+      toast("เริ่ม API test แล้ว กำลังรอผล…");
+      for (let i = 0; i < 60; i++) {
+        await new Promise((res) => setTimeout(res, 3000));
+        const g = await apiFetch(`/api/api-tests/${d.id}`);
+        if (!g.ok) continue;
+        const doc = await g.json();
+        if (!doc.running) {
+          const s = doc.report ? doc.report.summary : null;
+          toast(doc.error ? `API test พัง: ${doc.error}`
+            : `API test (${mode}) เสร็จ: ผ่าน ${s.ok}/${s.total} · error ${s.error_rate} · p95 ${s.p95_ms}ms`);
+          if (doc.report) {
+            const a = document.createElement("a");
+            a.className = "btn ghost"; a.href = `/api/api-tests/${d.id}/junit`;
+            a.textContent = "JUnit XML"; a.download = "";
+            bar.append(a);
+          }
+          return;
+        }
+      }
+      toast("API test ยังรันอยู่ — รอสักครู่แล้วดูผลอีกครั้ง");
+    } finally { setBusy(btn, false); }
+  };
+  const apiBtns = [
+    ["API regression", () => startApiTest("regression", {}, apiBtns[0])],
+    ["API cases", () => startApiTest("cases", {}, apiBtns[1])],
+    ["โหลด API", () => startApiTest("load", { users: 5, duration_s: 15 }, apiBtns[2])],
+    ["สร้าง test cases", async (btn) => {
+      setBusy(btn, true, "กำลังสร้าง…");
+      try {
+        const r = await apiFetch(`/api/bundles/${current}/test-cases`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ negatives: true }),
+        });
+        const d = await r.json().catch(() => ({}));
+        toast(r.ok ? `สร้างเคสแล้ว ${d.cases} เคส (ลบ ${d.negative_cases})` : "สร้างเคสไม่สำเร็จ: " + JSON.stringify(d));
+      } finally { setBusy(btn, false); }
+    }],
+    ["โหลด browser", async (btn) => {
+      setBusy(btn, true, "กำลังเริ่ม…");
+      try {
+        const r = await apiFetch(`/api/bundles/${current}/loadtest`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ users: 3, iterations: 2, mode: "replay" }),
+        });
+        toast(r.ok ? "เริ่มโหลดเทสต์ (browser) แล้ว" : "เริ่มไม่สำเร็จ: " + (await r.text()));
+      } finally { setBusy(btn, false); }
+    }],
+  ];
+  for (const [label, handler] of apiBtns) {
+    const b = document.createElement("button");
+    b.className = "btn ghost"; b.type = "button"; b.textContent = label;
+    b.onclick = () => handler(b);
+    bar.append(b);
+  }
   const note = document.createElement("span"); note.className = "note";
   note.textContent = redacted()
     ? "Export ทั้งหมดถูก mask secret ให้แล้ว — แชร์ไฟล์เหล่านี้ได้อย่างปลอดภัย"
@@ -1430,7 +1493,7 @@ async function pollStatus() {
         lastAgentResultSig = "";
       }
       if (agentWasRunning && !s.agent_running) { // refresh agent entries + chat history
-        loadBundles(); loadAgentTranscript(); loadGolden();
+        loadBundles(); loadAgentTranscript(); loadGolden(); loadSchedules();
         const sf = s.agent_result && s.agent_result.script_file;
         if (sf && String(sf).endsWith("-ai.py")) {
           const targetId = String(sf).replace(/-ai\.py$/, "");
@@ -1724,6 +1787,53 @@ async function loadGolden() {
         toast(rr.ok ? "ลบแล้ว" : "ลบไม่สำเร็จ: " + (await rr.text()));
         loadGolden();
       };
+      const schedBtn = document.createElement("button");
+      schedBtn.className = "btn ghost"; schedBtn.type = "button"; schedBtn.textContent = "⏰";
+      schedBtn.title = "ตั้งตารางเวลารายวัน (ซ่อมอัตโนมัติเมื่อพัง)";
+      schedBtn.onclick = async () => {
+        const rr = await apiFetch("/api/schedules", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: g.name + " (รายวัน)", kind: "golden", target: g.name,
+                                 interval_minutes: 1440, enabled: true, max_repair_attempts: 1 }),
+        });
+        toast(rr.ok ? "ตั้งตารางเวลาแล้ว" : "ตั้งเวลาไม่สำเร็จ: " + (await rr.text()));
+        loadSchedules();
+      };
+      row.append(" ", runBtn, " ", delBtn, " ", schedBtn);
+      list.appendChild(row);
+    }
+  } catch (_) {}
+}
+async function loadSchedules() {
+  const list = $("#schedules-list"); if (!list) return;
+  try {
+    const r = await apiFetch("/api/schedules");
+    if (!r.ok) return;
+    const items = await r.json();
+    list.textContent = "";
+    if (!items.length) { list.textContent = "ยังไม่มีตารางเวลา"; return; }
+    const head = document.createElement("div");
+    head.textContent = "⏰ ตารางเวลา:";
+    list.appendChild(head);
+    for (const s of items) {
+      const row = document.createElement("div");
+      row.className = "golden-row";
+      const targetTxt = s.kind === "golden" ? s.target : (s.task || "").slice(0, 40);
+      row.textContent = `${s.name} [${s.kind}:${targetTxt}] ทุก ${s.interval_minutes} นาที · ${s.enabled ? "" : "ปิดใช้งาน · "}สถานะ: ${s.last_status || "—"}`;
+      const runBtn = document.createElement("button");
+      runBtn.className = "btn ghost"; runBtn.type = "button"; runBtn.textContent = "▶ รันเลย";
+      runBtn.onclick = async () => {
+        const rr = await apiFetch(`/api/schedules/${encodeURIComponent(s.id)}/run`, { method: "POST" });
+        toast(rr.ok ? "เริ่มรันตามตารางแล้ว" : "รันไม่สำเร็จ: " + (await rr.text()));
+        setTimeout(loadSchedules, 2000);
+      };
+      const delBtn = document.createElement("button");
+      delBtn.className = "btn ghost"; delBtn.type = "button"; delBtn.textContent = "ลบ";
+      delBtn.onclick = async () => {
+        const rr = await apiFetch(`/api/schedules/${encodeURIComponent(s.id)}`, { method: "DELETE" });
+        toast(rr.ok ? "ลบตารางเวลาแล้ว" : "ลบไม่สำเร็จ: " + (await rr.text()));
+        loadSchedules();
+      };
       row.append(" ", runBtn, " ", delBtn);
       list.appendChild(row);
     }
@@ -1827,3 +1937,4 @@ pollStatus();
 loadBundles();
 loadStorage();
 loadGolden();
+loadSchedules();
