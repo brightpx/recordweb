@@ -595,6 +595,45 @@ def phase2():
     check(2, "zip import + sacrificial delete", _zip_import_delete)
 
 
+def phase3():
+    def _effort_roundtrip():
+        r = httpx.get(BASE + "/api/settings", timeout=30)
+        assert r.status_code == 200, r.text[:200]
+        before = r.json().get("reasoning_effort") or ""
+        try:
+            r2 = httpx.post(BASE + "/api/settings", json={"reasoning_effort": "high"},
+                            timeout=30)
+            assert r2.status_code == 200, r2.text[:200]
+            saved = httpx.get(BASE + "/api/settings", timeout=30).json()
+            assert (saved.get("reasoning_effort") or "") == "high", \
+                f"saved effort={saved.get('reasoning_effort')!r}"
+            return "saved=high"
+        finally:
+            httpx.post(BASE + "/api/settings", json={"reasoning_effort": before},
+                       timeout=30)
+
+    def _models():
+        r = httpx.get(BASE + "/api/settings/models", timeout=60)
+        assert r.status_code == 200, r.text[:200]
+        data = r.json()
+        models = data.get("models") or []
+        assert isinstance(models, list)
+        source = data.get("source")
+        assert source in ("preset", "live") or models, f"source={source!r}"
+        return f"models={len(models)} source={source}"
+
+    def _tokens():
+        st = get_status()
+        total = st.get("agent_tokens_total")
+        assert isinstance(total, (int, float)) and total >= 0
+        model_present = bool(st.get("agent_model"))
+        return f"tokens_ge_0 model_present={model_present}"
+
+    check(3, "reasoning effort POST roundtrip (restored in finally)", _effort_roundtrip)
+    check(3, "settings models catalogue", _models)
+    check(3, "token totals exposed", _tokens)
+
+
 def _not_implemented():
     raise SkipCheck("phase not implemented yet")
 
@@ -603,7 +642,7 @@ PHASES = [
     (0, "harness + snapshot", phase0),
     (1, "record/replay/scan on local fixture", phase1),
     (2, "bundle mgmt, exports, secret gate, visual diff", phase2),
-    (3, "settings and tokens", _not_implemented),
+    (3, "settings and tokens", phase3),
     (4, "AI agent read-only + recording + pipeline", _not_implemented),
     (5, "full business flow + workflow 1-4 (gated)", _not_implemented),
     (6, "api tests, loadtests, golden, schedules, storage", _not_implemented),
