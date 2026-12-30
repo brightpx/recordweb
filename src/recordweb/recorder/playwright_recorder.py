@@ -52,6 +52,30 @@ def _start_beacon_server(q):
         def do_POST(self):
             try:
                 length = int(self.headers.get("Content-Length") or 0)
+            except Exception:
+                length = 0
+
+            def _discard(n):
+                remaining = n
+                while remaining > 0:
+                    chunk = self.rfile.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+
+            if self.path != "/clicks":
+                _discard(length)
+                self.send_response(404)
+                self._cors()
+                self.end_headers()
+                return
+            if length > 1_000_000:
+                _discard(length)
+                self.send_response(413)
+                self._cors()
+                self.end_headers()
+                return
+            try:
                 raw = self.rfile.read(length) if length else b""
                 q.put(json.loads(raw.decode("utf-8", "replace")))
             except Exception:

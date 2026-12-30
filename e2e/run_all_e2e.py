@@ -48,20 +48,33 @@ def mask(text) -> str:
     return s[:220]
 
 
+def _persist_result(row):
+    try:
+        st = load_state()
+        rows = st.get("results") or []
+        rows.append(row)
+        st["results"] = rows
+        save_state(st)
+    except Exception:
+        pass
+
+
 def check(phase, name, fn):
     try:
         detail = fn()
-        RESULTS.append({"phase": phase, "name": name, "status": "PASS",
-                        "detail": mask(detail or "")})
+        row = {"phase": phase, "name": name, "status": "PASS",
+               "detail": mask(detail or "")}
         print(f"PASS  [phase {phase}] {name} {mask(detail or '')}")
     except SkipCheck as exc:
-        RESULTS.append({"phase": phase, "name": name, "status": "SKIP",
-                        "detail": mask(str(exc))})
+        row = {"phase": phase, "name": name, "status": "SKIP",
+               "detail": mask(str(exc))}
         print(f"SKIP  [phase {phase}] {name} ({mask(str(exc))})")
     except Exception as exc:  # noqa: BLE001 - recorded as FAIL, suite continues
-        RESULTS.append({"phase": phase, "name": name, "status": "FAIL",
-                        "detail": mask(f"{type(exc).__name__}: {exc}")})
+        row = {"phase": phase, "name": name, "status": "FAIL",
+               "detail": mask(f"{type(exc).__name__}: {exc}")}
         print(f"FAIL  [phase {phase}] {name} ({mask(f'{type(exc).__name__}: {exc}')})")
+    RESULTS.append(row)
+    _persist_result(row)
 
 
 def load_state() -> dict:
@@ -77,12 +90,14 @@ def save_state(state: dict) -> None:
                           encoding="utf-8")
 
 
+_SNAPSHOT_THIS_RUN = None
+
+
 def snapshot_if_needed() -> Path:
-    state = load_state()
-    existing = state.get("snapshot_path")
-    if existing and Path(existing).is_dir():
-        return Path(existing)
-    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    global _SNAPSHOT_THIS_RUN
+    if _SNAPSHOT_THIS_RUN is not None and _SNAPSHOT_THIS_RUN.is_dir():
+        return _SNAPSHOT_THIS_RUN
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}"
     dest = RECORDINGS / "backups" / ts
     dest.mkdir(parents=True, exist_ok=True)
     for fname in ("settings.json", "schedules.json"):
@@ -92,6 +107,16 @@ def snapshot_if_needed() -> Path:
     sess = RECORDINGS / "agent-session"
     if sess.is_dir():
         shutil.copytree(sess, dest / "agent-session", dirs_exist_ok=True)
+    # prune: keep only the newest 3 snapshots (they may contain session data)
+    try:
+        backups = sorted((RECORDINGS / "backups").iterdir(),
+                         key=lambda p: p.name, reverse=True)
+        for old in backups[3:]:
+            shutil.rmtree(old, ignore_errors=True)
+    except Exception:
+        pass
+    _SNAPSHOT_THIS_RUN = dest
+    state = load_state()
     state["snapshot_path"] = str(dest)
     save_state(state)
     return dest
@@ -110,11 +135,13 @@ def restore_snapshot() -> bool:
         elif (RECORDINGS / fname).exists():
             (RECORDINGS / fname).unlink()
     src_sess = snap_path / "agent-session"
+    dst_sess = RECORDINGS / "agent-session"
     if src_sess.is_dir():
-        dst_sess = RECORDINGS / "agent-session"
         if dst_sess.exists():
             shutil.rmtree(dst_sess, ignore_errors=True)
         shutil.copytree(src_sess, dst_sess)
+    elif dst_sess.exists():
+        shutil.rmtree(dst_sess, ignore_errors=True)
     return True
 
 
@@ -125,13 +152,12 @@ def get_status() -> dict:
 
 
 def wait_agent_done(run_id, timeout=1500):
+    """Return the run record once it is terminal: a result dict exists
+    (successful/error present, even with steps=0) and this run is no
+    longer actively executing. Fast failures return immediately."""
     deadline = time.time() + timeout
-    saw_running = False
     while time.time() < deadline:
         st = get_status()
-        if st.get("agent_id") == run_id and (st.get("agent_running")
-                                             or st.get("agent_waiting_close")):
-            saw_running = True
         rec = None
         try:
             rr = httpx.get(f"{BASE}/api/agent-runs/{run_id}", timeout=15)
@@ -139,12 +165,44 @@ def wait_agent_done(run_id, timeout=1500):
                 rec = rr.json()
         except Exception:
             rec = None
-        if saw_running and rec and rec.get("steps"):
-            if not st.get("agent_running") or st.get("agent_waiting_close") \
-                    or st.get("agent_id") != run_id:
-                return rec
+        terminal = isinstance(rec, dict) and ("successful" in rec or rec.get("error"))
+        still_running_this = bool(
+            st.get("agent_running") and st.get("agent_id") == run_id
+            and not st.get("agent_waiting_close"))
+        if terminal and not still_running_this:
+            return rec
         time.sleep(5)
     raise AssertionError(f"agent run {run_id} not done within {timeout}s")
+
+
+_QUOTA_LATCHED = False
+_QUOTA_RE = re.compile(
+    r"(?i)quota|rate.?limit|too many requests|\b429\b|insufficient (balance|quota|credit)")
+
+
+def _is_quota_error(text) -> bool:
+    return bool(_QUOTA_RE.search(str(text or "")))
+
+
+def _latch_if_quota(rec) -> bool:
+    global _QUOTA_LATCHED
+    if _is_quota_error((rec or {}).get("error") or (rec or {}).get("final_result")):
+        _QUOTA_LATCHED = True
+    return _QUOTA_LATCHED
+
+
+def _require_not_latched():
+    if _QUOTA_LATCHED:
+        raise SkipCheck("provider quota latch set earlier in this suite run")
+
+
+def _stop_agent_twice():
+    for _ in range(2):
+        try:
+            httpx.post(BASE + "/api/agent/stop", timeout=60)
+        except Exception:
+            pass
+        time.sleep(2)
 
 
 def wait_pipeline(run_id, timeout=900):
@@ -177,6 +235,15 @@ def wait_replay_done(timeout=600, replay_id=None):
 
 def start_managed_server():
     global _SERVER_PROC, BASE
+    try:
+        existing = httpx.get("http://127.0.0.1:8765/api/record/status", timeout=2)
+        if existing.status_code == 200:
+            raise AssertionError(
+                "external server on 8765 still running; stop it before --spawn-server")
+    except AssertionError:
+        raise
+    except Exception:
+        pass
     env = {**os.environ}
     env.setdefault("RW_AGENT_PROVIDER", "opencode-go")
     _SERVER_PROC = subprocess.Popen(
@@ -297,6 +364,10 @@ def phase1():
             assert (fixture_root / "cookies.json").is_file()
             raw = clicks_file.read_text(encoding="utf-8", errors="replace")
             assert sentinel not in raw
+            listed = httpx.get(BASE + "/api/bundles", timeout=30).json()
+            items = listed if isinstance(listed, list) else listed.get("bundles", [])
+            assert any(b.get("id") == fixture_bundle_id for b in items), \
+                "fixture bundle not visible to server (recordings dir mismatch)"
             state = load_state()
             state.setdefault("bundles", {})["fixture"] = fixture_bundle_id
             state["fixture_sentinel"] = sentinel
@@ -397,6 +468,12 @@ def phase1():
             return f"entries={len(entries)}"
 
         def _scan():
+            def _scan_ids():
+                data = httpx.get(BASE + "/api/bundles", timeout=30).json()
+                items = data if isinstance(data, list) else data.get("bundles", [])
+                return {b.get("id") for b in items if b.get("origin") == "scan"}
+
+            before_ids = _scan_ids()
             r = httpx.post(BASE + "/api/record/scan", json={
                 "url": base_url + "/", "max_pages": 5, "max_depth": 2,
                 "headed": False}, timeout=30)
@@ -406,19 +483,12 @@ def phase1():
                 if not get_status().get("scan_running"):
                     break
                 time.sleep(3)
-            bundles = httpx.get(BASE + "/api/bundles", timeout=30).json()
-            items = bundles if isinstance(bundles, list) else bundles.get("bundles", [])
-            mine = [b for b in items
-                    if b.get("origin") == "scan" and str(b.get("id", "")) not in ("",)
-                    and base_url.split(":")[-1].split("/")[0] in str(b)]
-            # fallback: any new scan bundles since phase start are also fine to count
-            assert len(mine) >= 1 or any(b.get("origin") == "scan" for b in items), \
-                "no scan bundles found"
+            new_ids = sorted(_scan_ids() - before_ids)
+            assert len(new_ids) >= 2, f"new scan bundles={len(new_ids)}"
             state = load_state()
-            state.setdefault("bundles", {})["scan"] = [
-                b.get("id") for b in items if b.get("origin") == "scan"]
+            state.setdefault("bundles", {})["scan"] = new_ids
             save_state(state)
-            return f"scan bundles={len(state['bundles'].get('scan', []))}"
+            return f"new scan bundles={len(new_ids)}"
 
         def _mitm():
             mitm = shutil.which("mitmdump") or str(
@@ -460,7 +530,14 @@ def phase2():
     state = load_state()
     fixture_id = (state.get("bundles") or {}).get("fixture")
     if not fixture_id:
-        raise SkipCheck("run --phase 1 first (no fixture bundle in state)")
+        def _skip():
+            raise SkipCheck("run --phase 1 first (no fixture bundle in state)")
+        for _n in ("bundle origins + rename roundtrip", "export all formats (redacted)",
+                   "secret gate blocks literal, allows env-based",
+                   "visual diff identical/changed/traversal",
+                   "zip import + sacrificial delete"):
+            check(2, _n, _skip)
+        return
 
     def _bundles():
         r = httpx.get(BASE + "/api/bundles", timeout=30)
@@ -658,7 +735,13 @@ def phase4():
         assert r.status_code == 200, r.text[:200]
         run_id = r.json()["id"]
         run_id_box["run_id"] = run_id
-        rec = wait_agent_done(run_id, timeout=1500)
+        try:
+            rec = wait_agent_done(run_id, timeout=1500)
+        except AssertionError:
+            _stop_agent_twice()
+            raise
+        if _latch_if_quota(rec) and not rec.get("successful"):
+            raise SkipCheck("provider quota/limit reached (latched)")
         assert rec.get("successful"), f"agent not successful: {str(rec.get('error'))[:120]}"
         assert (rec.get("steps") or 0) > 0
         state = load_state()
@@ -668,6 +751,7 @@ def phase4():
         return f"steps={rec.get('steps')}"
 
     def _bundle():
+        _require_not_latched()
         run_id = run_id_box.get("run_id") or (load_state().get("runs") or {}).get("readonly")
         assert run_id, "no readonly run id (run 4.1 first)"
         root = RECORDINGS / f"{run_id}.record"
@@ -688,8 +772,14 @@ def phase4():
         return f"entries={n_entries} types={sorted(types)}"
 
     def _pipeline():
+        _require_not_latched()
         run_id = run_id_box.get("run_id") or (load_state().get("runs") or {}).get("readonly")
         assert run_id, "no readonly run id"
+        _ai_py = RECORDINGS / "agent-runs" / f"{run_id}-ai.py"
+        _rec_py = RECORDINGS / "agent-runs" / f"{run_id}-recorded.py"
+        if _ai_py.is_file() and _rec_py.is_file():
+            compile(_ai_py.read_text(encoding="utf-8", errors="replace"), str(_ai_py), "exec")
+            return "already ready (files present)"
         pipe = wait_pipeline(run_id, timeout=900)
         assert pipe.get("status") == "ready", f"pipeline={pipe}"
         ai_py = RECORDINGS / "agent-runs" / f"{run_id}-ai.py"
@@ -699,6 +789,7 @@ def phase4():
         return f"attempts={pipe.get('attempts')} ai+recorded exist"
 
     def _transcript():
+        _require_not_latched()
         r = httpx.get(BASE + "/api/agent-session/transcript", timeout=30)
         assert r.status_code == 200, r.text[:200]
         data = r.json()
@@ -709,6 +800,7 @@ def phase4():
         return f"turns={len(turns)} reasoning_somewhere={has_reasoning}"
 
     def _delete_writer_run():
+        _require_not_latched()
         st = get_status()
         writer_id = st.get("agent_id") or ""
         assert str(writer_id).endswith("-script"), f"agent_id={writer_id!r} not a writer run"
@@ -719,9 +811,7 @@ def phase4():
         return "writer run deleted"
 
     def _cleanup():
-        for _ in range(2):
-            httpx.post(BASE + "/api/agent/stop", timeout=60)
-            time.sleep(2)
+        _stop_agent_twice()
         st = get_status()
         assert not st.get("agent_running")
         return "stopped twice, not running"
@@ -768,7 +858,13 @@ def phase5():
         assert r.status_code == 200, r.text[:200]
         run_id = r.json()["id"]
         full_box["run_id"] = run_id
-        rec = wait_agent_done(run_id, timeout=1500)
+        try:
+            rec = wait_agent_done(run_id, timeout=1500)
+        except AssertionError:
+            _stop_agent_twice()
+            raise
+        if _latch_if_quota(rec) and not rec.get("successful"):
+            raise SkipCheck("provider quota/limit reached (latched)")
         final = str(rec.get("final_result") or "").lower()
         assert rec.get("successful"), f"not successful: {str(rec.get('error'))[:120]}"
         assert "submit for approve success" in final, "submit success text missing"
@@ -784,6 +880,7 @@ def phase5():
         return f"steps={rec.get('steps')} customer_no_present={bool(re.search(chr(92)+'d{10}', final))}"
 
     def _evidence():
+        _require_not_latched()
         run_id = full_box.get("run_id") or (load_state().get("runs") or {}).get("full")
         assert run_id
         lst = httpx.get(f"{BASE}/api/agent-runs/{run_id}/evidence", timeout=30)
@@ -805,6 +902,7 @@ def phase5():
         return f"files={len(files)}"
 
     def _ai_script():
+        _require_not_latched()
         run_id = full_box.get("run_id") or (load_state().get("runs") or {}).get("full")
         assert run_id
         script = RECORDINGS / "agent-runs" / f"{run_id}-ai.py"
@@ -816,20 +914,23 @@ def phase5():
         return "ai script compiled (pipeline-generated)"
 
     def _replay2():
+        _require_not_latched()
         run_id = full_box.get("run_id") or (load_state().get("runs") or {}).get("full")
         assert run_id
         r = httpx.post(f"{BASE}/api/agent-runs/{run_id}/run-script?count=2", timeout=30)
         assert r.status_code == 200, r.text[:200]
-        wait_replay_done(timeout=600)
+        wait_replay_done(timeout=600, replay_id=r.json().get("id") or run_id)
         log = (RECORDINGS / "agent-runs" / f"{run_id}-replay.log").read_text(
             encoding="utf-8", errors="replace")
-        exit0 = log.count("exit 0")
+        exit0 = len(re.findall(r"=== replay \d+ exit 0 ===", log))
+        assert exit0 == 2, f"expected 2 successful rounds, exit0 lines={exit0}"
         ids = set(re.findall(r"\b\d{13}\b", log))
         if ids and len(ids) < 2:
             raise SkipCheck("ids identical across rounds (server env may pin RW_TEST_THAI_ID)")
         return f"exit0={exit0} distinct_ids={len(ids) if ids else 'none-printed'}"
 
     def _help_fix():
+        _require_not_latched()
         run_id = full_box.get("run_id") or (load_state().get("runs") or {}).get("full")
         assert run_id
         src = RECORDINGS / "agent-runs" / f"{run_id}-ai.py"
@@ -846,21 +947,31 @@ def phase5():
             "max_steps": 30, "headed": False, "session": "continue",
             "keep_browser_open": False}, timeout=30)
         assert r.status_code == 200, r.text[:200]
-        wait_agent_done(r.json()["id"], timeout=900)
+        try:
+            rec = wait_agent_done(r.json()["id"], timeout=900)
+        except AssertionError:
+            _stop_agent_twice()
+            raise
+        if _latch_if_quota(rec) and not rec.get("successful"):
+            raise SkipCheck("provider quota/limit reached (latched)")
+        assert rec.get("successful"), "help-fix agent did not succeed"
         return "help-fix continue task completed"
 
     def _logout():
+        _require_not_latched()
+        r = httpx.post(BASE + "/api/agent/run", json={
+            "url": "https://amc-core-dev.tbn.co.th/index.html",
+            "task": "logout ออกจากระบบให้เรียบร้อย แล้วรายงานสั้น ๆ ว่าออกจากระบบแล้วเท่านั้น",
+            "max_steps": 15, "headed": False, "session": "continue",
+            "keep_browser_open": False}, timeout=30)
+        assert r.status_code == 200, r.text[:200]
         try:
-            r = httpx.post(BASE + "/api/agent/run", json={
-                "url": "https://amc-core-dev.tbn.co.th/index.html",
-                "task": "logout ออกจากระบบให้เรียบร้อย แล้วรายงานสั้น ๆ ว่าออกจากระบบแล้วเท่านั้น",
-                "max_steps": 15, "headed": False, "session": "continue",
-                "keep_browser_open": False}, timeout=30)
-            if r.status_code == 200:
-                wait_agent_done(r.json()["id"], timeout=300)
-            return "logout task done"
-        except Exception as exc:
-            return f"logout best-effort note: {type(exc).__name__}"
+            rec = wait_agent_done(r.json()["id"], timeout=300)
+        except AssertionError:
+            _stop_agent_twice()
+            raise
+        assert rec.get("successful"), "logout task did not succeed"
+        return "logout task done"
 
     check(5, "full business flow (new session)", _full_flow)
     check(5, "evidence collect/list/download", _evidence)
@@ -941,20 +1052,35 @@ def phase6():
     def _api_regression():
         doc = _api_fire("regression")
         s = doc["report"]["summary"]
+        checks = doc["report"].get("checks") or []
+        conn = sum(1 for c in checks if c.get("error"))
+        if checks and s.get("ok", 0) == 0 and conn >= max(1, int(len(checks) * 0.9)):
+            raise SkipCheck("target unreachable (connectivity errors dominate)")
         assert s["total"] > 0
-        return f"total={s['total']} ok={s['ok']} junit_test_id={doc['id']}"
+        assert s["ok"] == s["total"], f"regression failures: ok={s['ok']}/{s['total']}"
+        _st = load_state()
+        _st["last_api_test_id"] = doc["id"]
+        save_state(_st)
+        return f"total={s['total']} ok={s['ok']}"
 
     def _api_cases():
         doc = _api_fire("cases")
         checks = doc["report"].get("checks") or []
+        conn = sum(1 for c in checks if c.get("error"))
+        if checks and doc["report"]["summary"].get("ok", 0) == 0 \
+                and conn >= max(1, int(len(checks) * 0.9)):
+            raise SkipCheck("target unreachable (connectivity errors dominate)")
         negs = [c for c in checks if c.get("kind") == "negative"]
         if negs:
             assert all(c["ok"] for c in negs), "negative case did not get 4xx"
+        regs = [c for c in checks if c.get("kind") != "negative"]
+        assert all(c["ok"] for c in regs), "regression case failed"
         return f"total={doc['report']['summary']['total']} negatives={len(negs)}"
 
     def _api_junit():
         import xml.etree.ElementTree as ET
-        doc = _api_fire("regression")
+        _tid = load_state().get("last_api_test_id") or ""
+        doc = _poll_api_test(_tid) if _tid else _api_fire("regression")
         r = httpx.get(f"{BASE}/api/api-tests/{doc['id']}/junit", timeout=30)
         assert r.status_code == 200, r.text[:200]
         root = ET.fromstring(r.text)
@@ -983,10 +1109,17 @@ def phase6():
         deadline = time.time() + 600
         while time.time() < deadline:
             got = httpx.get(f"{BASE}/api/bundles/{fixture_id}/loadtest", timeout=30)
-            if got.status_code == 200 and got.json().get("report"):
-                s = got.json()["report"]["summary"]
-                assert s["total"] == 2 and s["ok"] == 2, f"summary={s}"
-                return f"total={s['total']} ok={s['ok']}"
+            if got.status_code == 200:
+                doc = got.json()
+                if doc.get("error"):
+                    raise AssertionError(f"loadtest error: {doc['error']}")
+                if doc.get("report") and not doc.get("running"):
+                    s = doc["report"]["summary"]
+                    assert s["total"] == 2 and s["ok"] == 2, f"summary={s}"
+                    _st = load_state()
+                    _st["last_loadtest_bundle"] = fixture_id
+                    save_state(_st)
+                    return f"total={s['total']} ok={s['ok']}"
             time.sleep(3)
         raise AssertionError("browser loadtest not done in 600s")
 
@@ -1039,9 +1172,16 @@ def phase6():
             time.sleep(5)
         raise AssertionError(f"schedule {sid} did not reach {want_statuses}: {last}")
 
-    def _schedules():
+    _sink_url_box = {}
+
+    def _ensure_sink():
         nonlocal sink_srv
-        sink_srv, sink_url = _start_sink()
+        if sink_srv is None:
+            sink_srv, _sink_url_box["url"] = _start_sink()
+        return _sink_url_box["url"]
+
+    def _schedules_webhook():
+        sink_url = _ensure_sink()
         created = []
         try:
             ok = httpx.post(BASE + "/api/schedules", json={
@@ -1055,7 +1195,17 @@ def phase6():
             _wait_schedule(created[-1], {"success"}, timeout=300)
             assert any(e.get("status") == "success" for e in sink_events), \
                 f"sink events={sink_events}"
-            # broken script + auto-repair
+            return "webhook success received"
+        finally:
+            for sid in created:
+                httpx.request("DELETE", f"{BASE}/api/schedules/{sid}", timeout=30)
+
+    def _schedules_repair():
+        nonlocal sink_srv
+        _require_not_latched()
+        sink_url = _ensure_sink()
+        created = []
+        try:
             _plant_golden("e2e-broken", 'print("broken")\nraise SystemExit(3)\n')
             bad = httpx.post(BASE + "/api/schedules", json={
                 "name": "e2e broken repair", "kind": "golden", "target": "e2e-broken",
@@ -1068,8 +1218,9 @@ def phase6():
             fin = _wait_schedule(created[-1], {"success", "failed"}, timeout=1200)
             assert fin.get("last_status") == "success", \
                 f"repair did not converge: {fin.get('last_status')} {fin.get('last_detail')}"
-            return "webhook success + repair converged"
+            return "webhook after repair converged"
         finally:
+            _stop_agent_twice()
             for sid in created:
                 httpx.request("DELETE", f"{BASE}/api/schedules/{sid}", timeout=30)
             for name in ("e2e-gold", "e2e-broken"):
@@ -1097,7 +1248,8 @@ def phase6():
     check(6, "api load (gated)", _api_load)
     check(6, "browser loadtest replay mode", _browser_loadtest)
     check(6, "golden planted run + secret create blocked", _golden_run)
-    check(6, "schedules webhook + auto-repair", _schedules)
+    check(6, "schedule webhook success", _schedules_webhook)
+    check(6, "schedule auto-repair converges", _schedules_repair)
     check(6, "storage report + cleanup no-op", _storage)
 
 
@@ -1147,6 +1299,42 @@ def phase7():
         global _SERVER_PROC
         if _SERVER_PROC is None:
             raise SkipCheck("requires --spawn-server (harness-owned server)")
+        _require_not_latched()
+        assert get_status().get("orphan_count", 0) == 0, "pre-existing orphan at baseline"
+
+        def _cim_leaked_chromes():
+            try:
+                ps = subprocess.run(
+                    ["powershell", "-NoProfile", "-Command",
+                     "Get-CimInstance Win32_Process -Filter "
+                     "\"Name='chrome.exe' OR Name='msedge.exe'\" "
+                     "| Select-Object ProcessId, ParentProcessId, Name, CommandLine "
+                     "| ConvertTo-Json -Compress"],
+                    capture_output=True, text=True, encoding="utf-8",
+                    errors="replace", timeout=30)
+                procs = json.loads(ps.stdout) if ps.stdout and ps.stdout.strip() else []
+            except Exception:
+                return []
+            if isinstance(procs, dict):
+                procs = [procs]
+            by_pid = {}
+            for pr in procs:
+                try:
+                    by_pid[int(pr.get("ProcessId"))] = pr
+                except Exception:
+                    continue
+            profile = str((RECORDINGS / "agent-profile").resolve()).replace("/", "\\").lower()
+            leaked = []
+            for pr in procs:
+                cmd = str(pr.get("CommandLine") or "").replace("/", "\\").lower()
+                try:
+                    ppid = int(pr.get("ParentProcessId"))
+                except Exception:
+                    continue
+                if profile in cmd and ppid not in by_pid:
+                    leaked.append(pr.get("ProcessId"))
+            return leaked
+
         run_id = None
         try:
             r = httpx.post(BASE + "/api/agent/run", json={
@@ -1158,12 +1346,15 @@ def phase7():
                 "keep_browser_open": True}, timeout=30)
             assert r.status_code == 200, r.text[:200]
             run_id = r.json()["id"]
+            saw_running = False
             deadline = time.time() + 60
             while time.time() < deadline:
                 if get_status().get("agent_running"):
+                    saw_running = True
                     break
                 time.sleep(1)
-            # kill ONLY the server process (runner child must survive as orphan)
+            assert saw_running, "agent never showed running before server kill"
+            # kill ONLY the server process (runner child survives as orphan)
             _SERVER_PROC.terminate()
             _SERVER_PROC.wait(timeout=15)
             _SERVER_PROC = None
@@ -1185,26 +1376,46 @@ def phase7():
                     break
                 time.sleep(3)
             assert get_status().get("orphan_count", 1) == 0, "orphan not cleared by stop"
-            return f"orphan seen+cleared run={run_id}"
+            leaked = _cim_leaked_chromes()
+            assert not leaked, f"agent-profile chromes still alive: {len(leaked)}"
+            r2 = httpx.post(BASE + "/api/agent/run", json={
+                "url": "https://amc-core-dev.tbn.co.th/index.html",
+                "task": ("งานอ่านอย่างเดียว ห้ามสร้าง/แก้ไข/ลบข้อมูลใด ๆ: login maker "
+                         "ด้วยบัญชีเดิมจากบทสนทนา -> Customer Overview -> "
+                         "อ่านจำนวนรายการทั้งหมดในตาราง แล้วรายงานตัวเลข"),
+                "max_steps": 20, "headed": False, "session": "continue",
+                "keep_browser_open": False}, timeout=30)
+            assert r2.status_code == 200, r2.text[:200]
+            rec2 = wait_agent_done(r2.json()["id"], timeout=600)
+            if _latch_if_quota(rec2) and not rec2.get("successful"):
+                raise SkipCheck("provider quota/limit reached (latched)")
+            assert rec2.get("successful"), "follow-up run after orphan cleanup failed"
+            return f"orphan seen+cleared, follow-up run ok"
         finally:
-            # never leave a quota-burning runner behind
+            # scoped kill: only registry entries belonging to THIS run
             try:
-                runs_dir = RECORDINGS / "agent-runs"
-                for pf in runs_dir.glob("*.pid"):
-                    try:
-                        entry = json.loads(pf.read_text(encoding="utf-8"))
-                        pid = int(entry.get("runner_pid") or 0)
-                    except Exception:
-                        continue
-                    if pid:
-                        if os.name == "nt":
-                            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                                           capture_output=True, timeout=20)
-                        else:
-                            try:
-                                os.kill(pid, 9)
-                            except Exception:
-                                pass
+                if run_id:
+                    runs_dir = RECORDINGS / "agent-runs"
+                    for pf in runs_dir.glob("*.pid"):
+                        try:
+                            entry = json.loads(pf.read_text(encoding="utf-8"))
+                        except Exception:
+                            continue
+                        if entry.get("run_id") != run_id:
+                            continue
+                        for key in ("runner_pid", "chrome_pid"):
+                            pid = entry.get(key)
+                            if not pid:
+                                continue
+                            if os.name == "nt":
+                                subprocess.run(
+                                    ["taskkill", "/PID", str(int(pid)), "/T", "/F"],
+                                    capture_output=True, timeout=20)
+                            else:
+                                try:
+                                    os.kill(int(pid), 9)
+                                except Exception:
+                                    pass
             except Exception:
                 pass
             if _SERVER_PROC is None:
@@ -1219,22 +1430,24 @@ def phase7():
 
 
 def phase8():
-    def _report():
-        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-        path = REPORTS / f"{ts}.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        doc = {"generated_at": datetime.now(timezone.utc).isoformat(),
-               "base": BASE, "results": RESULTS}
-        path.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
-        return f"report={path.name} checks={len(RESULTS)}"
-
     def _final_state():
         st = get_status()
         assert not st.get("agent_running")
+        assert not st.get("running"), "recorder still running"
         assert not st.get("replay_script_running")
         assert not st.get("scan_running")
         assert not st.get("browser_replay_running")
+        assert (st.get("pipeline") or {}).get("status") != "generating"
         assert st.get("orphan_count", 0) == 0, f"orphans={st.get('orphan_count')}"
+        state = load_state()
+        tid = state.get("last_api_test_id")
+        if tid:
+            doc = httpx.get(f"{BASE}/api/api-tests/{tid}", timeout=15).json()
+            assert not doc.get("running"), "api-test still running"
+        lb = state.get("last_loadtest_bundle")
+        if lb:
+            doc = httpx.get(f"{BASE}/api/bundles/{lb}/loadtest", timeout=15).json()
+            assert not doc.get("running"), "loadtest still running"
         return "no background jobs, orphans=0"
 
     def _restore():
@@ -1242,9 +1455,19 @@ def phase8():
         assert ok, "no snapshot to restore (run phase 0 first)"
         return "snapshot restored"
 
-    check(8, "write e2e report", _report)
+    def _report():
+        rows = load_state().get("results") or RESULTS
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        path = REPORTS / f"{ts}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        doc = {"generated_at": datetime.now(timezone.utc).isoformat(),
+               "base": BASE, "results": rows}
+        path.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+        return f"report={path.name} checks={len(rows)}"
+
     check(8, "final state clean", _final_state)
     check(8, "restore snapshot", _restore)
+    check(8, "write e2e report", _report)
 
 
 def _not_implemented():
@@ -1286,19 +1509,34 @@ def main():
             start_managed_server()
         state = load_state()
         state["server_mode"] = "spawned" if spawn else "external"
+        if args.phase is None:
+            state["results"] = []
         save_state(state)
         for num, _name, fn in PHASES:
             if args.phase is not None and num != args.phase:
                 continue
-            if num in (3, 4, 5):
+            if num in (3, 4, 5, 6, 7):
                 ran_ai_phases = True
                 snapshot_if_needed()
-            fn()
+            try:
+                fn()
+            except Exception as exc:  # one phase crashing must not abort the suite
+                row = {"phase": num, "name": "phase crashed", "status": "FAIL",
+                       "detail": mask(f"{type(exc).__name__}: {exc}")}
+                RESULTS.append(row)
+                _persist_result(row)
+                print(f"FAIL  [phase {num}] phase crashed ({row['detail']})")
     finally:
-        if args.restore or ran_ai_phases:
-            restore_snapshot()
+        try:
+            if args.restore or ran_ai_phases:
+                restore_snapshot()
+        except Exception:
+            pass
         if spawn:
-            stop_managed_server()
+            try:
+                stop_managed_server()
+            except Exception:
+                pass
 
     failed = [r for r in RESULTS if r["status"] == "FAIL"]
     print(f"\nsummary: PASS={sum(1 for r in RESULTS if r['status'] == 'PASS')} "
