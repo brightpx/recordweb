@@ -249,24 +249,15 @@ def _fill_expr(sel, inp):
     return '""'
 
 
-def generate_codegen_script(bundle_dir) -> str:
-    clicks_path = Path(bundle_dir) / "clicks.jsonl"
-    if not clicks_path.is_file():
-        return ""
-    try:
-        raw_lines = clicks_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except Exception:
-        return ""
+def _build_actions(events):
+    """Deduped action list from parsed clicks events: (actions, first_url).
+    Action tuples: ("goto", url) | ("click", specs, desc) |
+    ("fill", specs, fill_expr, desc). Shared by the script generator and
+    the offline locator verifier so both see identical sequences."""
     actions = []
     current_url = None
     first_url = ""
-    for raw in raw_lines:
-        if not raw.strip():
-            continue
-        try:
-            ev = json.loads(raw)
-        except Exception:
-            continue
+    for ev in events:
         if not isinstance(ev, dict):
             continue
         etype = str(ev.get("type") or "")
@@ -296,6 +287,28 @@ def generate_codegen_script(bundle_dir) -> str:
             deduped[-1] = act
         else:
             deduped.append(act)
+    return deduped, first_url
+
+
+def generate_codegen_script(bundle_dir) -> str:
+    clicks_path = Path(bundle_dir) / "clicks.jsonl"
+    if not clicks_path.is_file():
+        return ""
+    try:
+        raw_lines = clicks_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except Exception:
+        return ""
+    events = []
+    for raw in raw_lines:
+        if not raw.strip():
+            continue
+        try:
+            ev = json.loads(raw)
+        except Exception:
+            continue
+        if isinstance(ev, dict):
+            events.append(ev)
+    deduped, first_url = _build_actions(events)
     if len(deduped) < _MIN_ACTIONS:
         return ""
     # Login prelude: fills before the first click (and clicks up to a
@@ -353,3 +366,315 @@ def generate_codegen_script(bundle_dir) -> str:
             body_lines.append("                pass")
     header = _HEADER.replace("__APP_URL_REPR__", repr(first_url))
     return header.replace("{actions}", "\n".join(body_lines))
+
+
+# ── L0: offline locator verification against recorded DOM snapshots ─────
+# A deliberately small DOM matcher covering only the selector shapes this
+# generator emits (css child paths, #id, tag.class, :nth-of-type, attr
+# selectors) plus role/label/text semantics approximated from attributes.
+# It answers "does this locator resolve in the recorded page at that
+# point in the flow" without opening a browser.
+from html.parser import HTMLParser as _HTMLParser
+
+_VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input",
+              "link", "meta", "source", "track", "wbr"}
+
+
+class _Node:
+    __slots__ = ("tag", "attrs", "children", "parent", "texts")
+
+    def __init__(self, tag, attrs, parent):
+        self.tag = tag
+        self.attrs = attrs
+        self.children = []
+        self.parent = parent
+        self.texts = []
+
+
+class _TreeBuilder(_HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.root = _Node("[document]", {}, None)
+        self._stack = [self.root]
+
+    def _add(self, tag, attrs):
+        node = _Node(tag.lower(), dict(attrs), self._stack[-1])
+        self._stack[-1].children.append(node)
+        return node
+
+    def handle_starttag(self, tag, attrs):
+        node = self._add(tag, attrs)
+        if node.tag not in _VOID_TAGS:
+            self._stack.append(node)
+
+    def handle_startendtag(self, tag, attrs):
+        self._add(tag, attrs)
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        for i in range(len(self._stack) - 1, 0, -1):
+            if self._stack[i].tag == tag:
+                del self._stack[i:]
+                break
+
+    def handle_data(self, data):
+        if data:
+            self._stack[-1].texts.append(data)
+
+
+def _walk(root):
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        yield node
+        stack.extend(reversed(node.children))
+
+
+def _inner_text(node):
+    parts = []
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if n.texts:
+            parts.append(" ".join(n.texts))
+        stack.extend(reversed(n.children))
+    return " ".join(parts)
+
+
+def _norm(s):
+    return re.sub(r"\s+", " ", str(s or "")).strip()
+
+
+class _Snapshot:
+    def __init__(self, root):
+        self.root = root
+        self.nodes = list(_walk(root))
+        self.by_id = {}
+        for n in self.nodes:
+            nid = n.attrs.get("id")
+            if nid and nid not in self.by_id:
+                self.by_id[nid] = n
+        self.labels_by_for = {}
+        for n in self.nodes:
+            if n.tag == "label":
+                f = n.attrs.get("for")
+                if f:
+                    self.labels_by_for.setdefault(f, []).append(n)
+
+
+def _label_text_of(node, snap):
+    lb = node.attrs.get("aria-labelledby")
+    if lb:
+        parts = [_norm(_inner_text(snap.by_id[i])) for i in lb.split()
+                 if i in snap.by_id]
+        parts = [p for p in parts if p]
+        if parts:
+            return " ".join(parts)[:80]
+    nid = node.attrs.get("id")
+    if nid and nid in snap.labels_by_for:
+        return _norm(" ".join(_inner_text(l) for l in snap.labels_by_for[nid]))[:80]
+    anc = node.parent
+    while anc is not None:
+        if anc.tag == "label":
+            return _norm(_inner_text(anc))[:80]
+        anc = anc.parent
+    return ""
+
+
+def _accessible_name(node, snap):
+    return _norm(node.attrs.get("aria-label") or _label_text_of(node, snap)
+                 or _inner_text(node))[:80]
+
+
+def _role_of(node):
+    explicit = (node.attrs.get("role") or "").split()
+    if explicit:
+        return explicit[0].lower()
+    tag = node.tag
+    if tag == "button":
+        return "button"
+    if tag == "a":
+        return "link" if "href" in node.attrs else None
+    if tag == "select":
+        return "combobox"
+    if tag == "textarea":
+        return "textbox"
+    if tag == "input":
+        t = (node.attrs.get("type") or "text").lower()
+        if t in ("button", "submit", "reset"):
+            return "button"
+        if t == "checkbox":
+            return "checkbox"
+        if t == "radio":
+            return "radio"
+        return "textbox"
+    return None
+
+
+def _contains(anc, node):
+    cur = node
+    while cur is not None:
+        if cur is anc:
+            return True
+        cur = cur.parent
+    return False
+
+
+_SEG_ATTR_RE = re.compile(
+    r"^(?P<tag>[a-zA-Z][\w-]*)?\[(?P<attr>[\w-]+)(?P<op>\*=|=)?(?P<val>[^\]]*)\](?P<iflag>\s*i)?$")
+_SEG_SIMPLE_RE = re.compile(
+    r"^(?P<tag>[a-zA-Z][\w-]*)?(?P<id>#[\w-]+)?(?P<classes>(?:\.[\w-]+)*)"
+    r"(?::nth-of-type\((\d+)\))?$")
+
+
+def _match_segment(node, seg):
+    m = _SEG_ATTR_RE.match(seg)
+    if m:
+        if m.group("tag") and node.tag != m.group("tag").lower():
+            return False
+        raw = node.attrs.get(m.group("attr"))
+        if raw is None:
+            return False
+        val = m.group("val").strip()
+        if val.endswith((" i", " I")):
+            val = val[:-2].strip()
+        val = val.strip("'\"")
+        op = m.group("op") or "="
+        if op == "*=":
+            return val.lower() in raw.lower() if m.group("iflag") else val in raw
+        return raw.lower() == val.lower() if m.group("iflag") else raw == val
+    m = _SEG_SIMPLE_RE.match(seg)
+    if not m:
+        return False
+    if m.group("tag") and node.tag != m.group("tag").lower():
+        return False
+    if m.group("id") and node.attrs.get("id") != m.group("id")[1:]:
+        return False
+    classes = [c for c in (m.group("classes") or "").split(".") if c]
+    node_classes = (node.attrs.get("class") or "").split()
+    if any(c not in node_classes for c in classes):
+        return False
+    if m.group(4):
+        parent = node.parent
+        if parent is None:
+            return False
+        sibs = [c for c in parent.children if c.tag == node.tag]
+        if sibs.index(node) + 1 != int(m.group(4)):
+            return False
+    return True
+
+
+def _css_count(snap, selector):
+    selector = str(selector).strip()
+    if " > " in selector:
+        parts = [p.strip() for p in selector.split(" > ")]
+        count = 0
+        for node in snap.nodes:
+            if not _match_segment(node, parts[-1]):
+                continue
+            cur = node
+            ok = True
+            for part in reversed(parts[:-1]):
+                cur = cur.parent
+                if cur is None or cur.tag == "[document]" \
+                        or not _match_segment(cur, part):
+                    ok = False
+                    break
+            if ok:
+                count += 1
+        return count
+    return sum(1 for n in snap.nodes if _match_segment(n, selector))
+
+
+def _spec_count(snap, spec):
+    kind = spec[0] if spec else ""
+    if kind == "testid":
+        return sum(1 for n in snap.nodes
+                   if any(n.attrs.get(a) == spec[1]
+                          for a in ("data-testid", "data-test-id", "data-test")))
+    if kind == "role":
+        name = spec[2] if len(spec) > 2 else ""
+        return sum(1 for n in snap.nodes
+                   if _role_of(n) == spec[1]
+                   and (not name or _accessible_name(n, snap) == name))
+    if kind == "label":
+        count = 0
+        for lab in snap.nodes:
+            if lab.tag != "label" or _norm(_inner_text(lab)) != spec[1]:
+                continue
+            ctrl = None
+            f = lab.attrs.get("for")
+            if f and f in snap.by_id:
+                ctrl = snap.by_id[f]
+            else:
+                ctrl = next((d for d in _walk(lab)
+                             if d.tag in ("input", "select", "textarea", "button")), None)
+            if ctrl is not None:
+                count += 1
+        return count
+    if kind == "text":
+        exact = bool(spec[2]) if len(spec) > 2 else False
+        if exact:
+            els = [n for n in snap.nodes if _norm(_inner_text(n)) == spec[1]]
+            minimal = [e for e in els
+                       if not any(o is not e and _contains(e, o) for o in els)]
+            return len(minimal or els)
+        return sum(1 for n in snap.nodes if spec[1] in _norm(_inner_text(n)))
+    if kind == "css":
+        return _css_count(snap, spec[1])
+    return 0
+
+
+def offline_locator_report(bundle_dir) -> dict:
+    """L0 verification: every generated action's locator chain must resolve
+    against the DOM snapshot recorded at that point in the flow. No browser
+    and no network involved."""
+    bundle_dir = Path(bundle_dir)
+    clicks_path = bundle_dir / "clicks.jsonl"
+    dom_dir = bundle_dir / "dom"
+    snapshots = sorted(dom_dir.glob("*.html")) if dom_dir.is_dir() else []
+    if not clicks_path.is_file() or not snapshots:
+        return {"available": False, "verified": False, "actions": [],
+                "snapshot_count": len(snapshots)}
+    events = []
+    try:
+        for ln in clicks_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not ln.strip():
+                continue
+            try:
+                ev = json.loads(ln)
+            except Exception:
+                continue
+            if isinstance(ev, dict):
+                events.append(ev)
+    except Exception:
+        return {"available": False, "verified": False, "actions": [],
+                "snapshot_count": len(snapshots)}
+    deduped, _first = _build_actions(events)
+    parsed: dict = {}
+
+    def _snap(idx):
+        path = snapshots[idx]
+        if path not in parsed:
+            builder = _TreeBuilder()
+            builder.feed(path.read_text(encoding="utf-8", errors="replace"))
+            parsed[path] = _Snapshot(builder.root)
+        return parsed[path]
+
+    pointer = -1
+    results = []
+    for act in deduped:
+        if act[0] == "goto":
+            pointer = min(pointer + 1, len(snapshots) - 1)
+            continue
+        snap = _snap(max(pointer, 0))
+        specs = act[1]
+        counts = [_spec_count(snap, s) for s in specs]
+        desc = act[2] if act[0] == "click" else act[3]
+        results.append({"desc": desc,
+                        "grounded": any(c >= 1 for c in counts),
+                        "unique": any(c == 1 for c in counts),
+                        "counts": counts})
+    verified = bool(results) and all(r["grounded"] for r in results)
+    return {"available": True, "verified": verified, "actions": results,
+            "snapshot_count": len(snapshots)}
