@@ -54,13 +54,13 @@
   <section class="main">
     <section id="record-panel" class="panel tab-panel" data-tab-panel="record">
       <h2>บันทึก session ใหม่</h2>
-      <div class="howto"><b>วิธีใช้</b>
+      <details class="howto"><summary><b>วิธีใช้</b></summary>
         <ol>
           <li>ใส่ URL เริ่มต้น แล้วเลือกโหมดบันทึก (Playwright / CDP / MITM)</li>
           <li>ติ๊กโหมดคลิกเมาส์ ถ้าอยากให้ replay เล่นคลิกกลับให้</li>
           <li>กดเริ่มบันทึก → ทำ flow ในเบราว์เซอร์ → กดหยุด</li>
         </ol>
-      </div>
+      </details>
       <label class="field-label" for="url">URL เริ่มต้น</label>
       <input id="url" class="input" placeholder="https://เว็บจองบัตร…">
       <label class="field-label" for="record-mode">โหมดบันทึก</label>
@@ -83,13 +83,13 @@
 
     <section id="scan-panel" class="panel tab-panel" data-tab-panel="scan" hidden>
       <h2>สแกนเว็บอัตโนมัติ</h2>
-      <div class="howto"><b>วิธีใช้</b>
+      <details class="howto"><summary><b>วิธีใช้</b></summary>
         <ol>
           <li>ใส่ URL เว็บที่ต้องการสแกน ตั้งหน้าสูงสุดและความลึก (ลึก 1 = หน้าที่ลิงก์จากหน้าแรก)</li>
           <li>กดเริ่มสแกน — แต่ละหน้าจะแยกเป็นไฟล์ใน Recordings</li>
           <li>กดหยุดกลางคันได้ หน้าที่เสร็จแล้วไม่หาย</li>
         </ol>
-      </div>
+      </details>
       <label class="field-label" for="scan-url">URL เริ่มต้น</label>
       <input id="scan-url" class="input" placeholder="https://เว็บที่ต้องการสแกน…">
       <div class="row small scan-nums">
@@ -108,7 +108,7 @@
 
     <section id="agent-panel" class="panel tab-panel" data-tab-panel="agent" hidden>
       <h2>AI Agent (browser-use)</h2>
-      <div class="howto"><b>วิธีใช้</b>
+      <details class="howto"><summary><b>วิธีใช้</b></summary>
         <ol>
           <li>ใส่ URL เริ่มต้น (ไม่บังคับ) แล้วพิมพ์งานที่ให้ agent ทำ</li>
           <li>กดเริ่มงาน แล้วดูผลและ log ความคืบหน้าในกล่องด้านล่าง</li>
@@ -117,6 +117,18 @@
           <li>ถ้ารันไม่จบหรือถูกหยุดกลางคัน เซสชันล่าสุดยังถูกเก็บไว้ — กด “ทำต่อในเซสชันล่าสุด” เพื่อสานต่อจากบทสนทนาและหน้าเว็บเดิม หรือ “เริ่มเซสชันใหม่” เพื่อเริ่มสด</li>
           <li>ใช้ key จากเซิร์ฟเวอร์ (เช่น OpenCode Go อ่านอัตโนมัติ)</li>
         </ol>
+      </details>
+      <p class="hint" id="pipeline-status" hidden></p>
+      <div id="pipeline-steps" class="pipeline-steps" hidden>
+        <div class="pipe-node" data-stage="record"><span class="pipe-dot"></span><span class="pipe-label">บันทึกขณะรัน</span></div>
+        <div class="pipe-link"></div>
+        <div class="pipe-node" data-stage="generate"><span class="pipe-dot"></span><span class="pipe-label">สร้างสคริปต์</span></div>
+        <div class="pipe-link"></div>
+        <div class="pipe-node" data-stage="verify"><span class="pipe-dot"></span><span class="pipe-label">ยืนยันสคริปต์</span></div>
+        <div class="pipe-link"></div>
+        <div class="pipe-node" data-stage="repair"><span class="pipe-dot"></span><span class="pipe-label">ซ่อมอัตโนมัติ</span></div>
+        <div class="pipe-link"></div>
+        <div class="pipe-node" data-stage="ready"><span class="pipe-dot"></span><span class="pipe-label">พร้อมรัน</span></div>
       </div>
       <p class="hint" id="agent-model-hint">โมเดล: — · เปลี่ยนได้ในแท็บ “ตั้งค่า”</p>
       <p id="agent-session-info" class="session-info">💾 ยังไม่มีเซสชันที่บันทึกไว้ — งานแรกจะเริ่มเซสชันใหม่</p>
@@ -182,18 +194,6 @@
         <div id="evidence-grid" class="evidence-grid"></div>
       </div>
       <p class="hint" id="agent-status">ใช้ key ของเซิร์ฟเวอร์ (RW_LLM_API_KEY หรือ provider ของ OpenCode ที่ login ไว้ เช่น opencode-go)</p>
-      <p class="hint" id="pipeline-status" hidden></p>
-      <div id="pipeline-steps" class="pipeline-steps" hidden>
-        <div class="pipe-node" data-stage="record"><span class="pipe-dot"></span><span class="pipe-label">บันทึกขณะรัน</span></div>
-        <div class="pipe-link"></div>
-        <div class="pipe-node" data-stage="generate"><span class="pipe-dot"></span><span class="pipe-label">สร้างสคริปต์</span></div>
-        <div class="pipe-link"></div>
-        <div class="pipe-node" data-stage="verify"><span class="pipe-dot"></span><span class="pipe-label">ยืนยันสคริปต์</span></div>
-        <div class="pipe-link"></div>
-        <div class="pipe-node" data-stage="repair"><span class="pipe-dot"></span><span class="pipe-label">ซ่อมอัตโนมัติ</span></div>
-        <div class="pipe-link"></div>
-        <div class="pipe-node" data-stage="ready"><span class="pipe-dot"></span><span class="pipe-label">พร้อมรัน</span></div>
-      </div>
       <div id="agent-chat" class="agent-chat" hidden>
         <div class="agent-result-head">💬 ประวัติการสนทนาในเซสชันนี้ <span class="muted small">(AI จำบริบทเหล่านี้ในงานถัดไป)</span></div>
         <div id="agent-chat-turns"></div>
@@ -207,14 +207,14 @@
         <h2>ตั้งค่า</h2>
         <button id="settings-refresh" class="btn ghost" title="ดึงรายการโมเดลล่าสุดจาก OpenCode Go">⟳ ดึงรายการโมเดลล่าสุด</button>
       </div>
-      <div class="howto"><b>วิธีใช้</b>
+      <details class="howto"><summary><b>วิธีใช้</b></summary>
         <ol>
           <li>เลือก preset โมเดลของ OpenCode Go ที่จะใช้กับ AI Agent</li>
           <li>คลิกการ์ดเพื่อเลือก — บันทึกทันทีและใช้กับงานถัดไปโดยไม่ต้อง restart</li>
           <li>ดูราคาต่อ 1M token ในแต่ละการ์ด — รุ่น Flash ถูกกว่า kimi-k3 หลายสิบเท่า</li>
           <li>เลือก reasoning effort (Low/Medium/High/Max) ได้ด้านบน — High/Max คิดละเอียดกว่าแต่ช้าและใช้ token มากกว่า</li>
         </ol>
-      </div>
+      </details>
       <div class="settings-current">
         <div class="settings-row">
           <span class="muted">ผู้ให้บริการ (provider)</span>
