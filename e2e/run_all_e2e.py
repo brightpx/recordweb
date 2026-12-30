@@ -451,6 +451,150 @@ def phase1():
         srv.shutdown()
 
 
+def phase2():
+    state = load_state()
+    fixture_id = (state.get("bundles") or {}).get("fixture")
+    if not fixture_id:
+        raise SkipCheck("run --phase 1 first (no fixture bundle in state)")
+
+    def _bundles():
+        r = httpx.get(BASE + "/api/bundles", timeout=30)
+        assert r.status_code == 200, r.text[:200]
+        data = r.json()
+        return data if isinstance(data, list) else data.get("bundles", [])
+
+    def _mgmt():
+        items = _bundles()
+        origins = {b.get("origin") for b in items}
+        assert "record" in origins, f"origins={origins}"
+        assert any(b.get("id") == fixture_id for b in items), "fixture bundle not listed"
+        # rename there and back (id is the directory name)
+        r = httpx.post(f"{BASE}/api/bundles/{fixture_id}/rename",
+                       json={"name": "e2e-fixture-renamed"}, timeout=30)
+        assert r.status_code == 200, r.text[:200]
+        new_id = r.json().get("new_id")
+        assert new_id and new_id != fixture_id
+        try:
+            back = httpx.post(f"{BASE}/api/bundles/{new_id}/rename",
+                              json={"name": "e2e-fixture"}, timeout=30)
+            assert back.status_code == 200, back.text[:200]
+            assert back.json().get("new_id") == fixture_id
+        finally:
+            if (RECORDINGS / new_id).exists() and not (RECORDINGS / fixture_id).exists():
+                shutil.move(str(RECORDINGS / new_id), str(RECORDINGS / fixture_id))
+        return f"origins={sorted(o for o in origins if o)}"
+
+    zip_bytes = {}
+
+    def _exports():
+        sentinel = state.get("fixture_sentinel") or ""
+        fmts = ["curl", "python", "js", "postman", "openapi", "wiremock",
+                "har", "zip", "catalog", "playwright", "playwright-ts"]
+        ok = 0
+        for fmt in fmts:
+            r = httpx.get(f"{BASE}/api/bundles/{fixture_id}/export/{fmt}?redacted=true",
+                          timeout=60)
+            if r.status_code == 422:
+                continue  # secret gate legitimately blocking is acceptable here
+            assert r.status_code == 200, f"{fmt}: {r.status_code} {r.text[:120]}"
+            assert r.content, f"{fmt}: empty body"
+            if fmt == "zip":
+                zip_bytes["data"] = r.content
+                assert r.content[:2] == b"PK"
+            elif sentinel:
+                assert sentinel.encode() not in r.content, f"{fmt}: sentinel leaked"
+            ok += 1
+        return f"formats ok={ok}/{len(fmts)}"
+
+    def _secret_gate():
+        runs = RECORDINGS / "agent-runs"
+        runs.mkdir(parents=True, exist_ok=True)
+        dirty = runs / "run-e2esecret-ai.py"
+        marker = runs / "run-e2esecret.json"
+        try:
+            dirty.write_text('password = "hunter2secret-value"\nprint("x")\n',
+                             encoding="utf-8")
+            r = httpx.get(BASE + "/api/agent-runs/run-e2esecret/ai-script/download",
+                          timeout=30)
+            assert r.status_code == 422, f"status={r.status_code}"
+            assert "hunter2secret-value" not in r.text
+            assert "password_literal" in r.text
+            dirty.write_text('import os\npw = os.environ["RW_MAKER_PASSWORD"]\nprint("ok")\n',
+                             encoding="utf-8")
+            r2 = httpx.get(BASE + "/api/agent-runs/run-e2esecret/ai-script/download",
+                           timeout=30)
+            assert r2.status_code == 200, r2.text[:200]
+            return "blocked dirty, allowed clean"
+        finally:
+            for f in (dirty, marker):
+                f.unlink(missing_ok=True)
+
+    def _visual():
+        try:
+            from PIL import Image
+        except Exception:
+            raise SkipCheck("Pillow not available")
+        r = httpx.get(f"{BASE}/api/bundles/{fixture_id}/screenshots", timeout=30)
+        assert r.status_code == 200, r.text[:200]
+        shots = r.json().get("screenshots") or []
+        assert shots, "no screenshots in fixture bundle"
+        a_rel = f"e2e-vis-a-{os.getpid()}.png"
+        b_rel = f"e2e-vis-b-{os.getpid()}.png"
+        try:
+            shutil.copy2(RECORDINGS / shots[0], RECORDINGS / a_rel)
+            shutil.copy2(RECORDINGS / shots[0], RECORDINGS / b_rel)
+            same = httpx.post(BASE + "/api/visual-diff", json={"a": a_rel, "b": a_rel},
+                              timeout=30)
+            assert same.status_code == 200 and same.json().get("ratio") == 0.0, same.text[:200]
+            img = Image.open(RECORDINGS / b_rel).convert("RGB")
+            img.paste((255, 0, 0), (0, 0, max(1, img.width // 2), img.height))
+            img.save(RECORDINGS / b_rel)
+            diff = httpx.post(BASE + "/api/visual-diff", json={"a": a_rel, "b": b_rel},
+                              timeout=30)
+            assert diff.status_code == 200 and diff.json().get("ratio", 0) > 0, diff.text[:200]
+            diff_id = diff.json()["diff"].split("/")[-1].rsplit(".", 1)[0]
+            got = httpx.get(f"{BASE}/api/visual-diff/{diff_id}", timeout=30)
+            assert got.status_code == 200 and got.content[:4] == b"\x89PNG"
+            bad = httpx.post(BASE + "/api/visual-diff",
+                             json={"a": "../outside.png", "b": a_rel}, timeout=30)
+            assert bad.status_code == 400, f"traversal status={bad.status_code}"
+            return f"ratio={diff.json().get('ratio')}"
+        finally:
+            for rel in (a_rel, b_rel):
+                (RECORDINGS / rel).unlink(missing_ok=True)
+
+    def _zip_import_delete():
+        assert zip_bytes.get("data"), "zip export missing (run exports check first)"
+        r = httpx.post(f"{BASE}/api/bundles/{fixture_id}/rename",
+                       json={"name": "e2e-fixture-away"}, timeout=30)
+        assert r.status_code == 200, r.text[:200]
+        away_id = r.json().get("new_id")
+        try:
+            imp = httpx.post(BASE + "/api/bundles/import",
+                             files={"file": (f"{fixture_id}.zip", zip_bytes["data"])},
+                             timeout=60)
+            assert imp.status_code == 200, imp.text[:200]
+            assert imp.json().get("id") == fixture_id
+            dele = httpx.request("DELETE", f"{BASE}/api/bundles/{fixture_id}", timeout=30)
+            assert dele.status_code == 200, dele.text[:200]
+        finally:
+            if away_id and (RECORDINGS / away_id).exists() \
+                    and not (RECORDINGS / fixture_id).exists():
+                shutil.move(str(RECORDINGS / away_id), str(RECORDINGS / fixture_id))
+            elif away_id and (RECORDINGS / away_id).exists():
+                # import copy still there: drop it, keep the away original
+                shutil.rmtree(RECORDINGS / fixture_id, ignore_errors=True)
+                shutil.move(str(RECORDINGS / away_id), str(RECORDINGS / fixture_id))
+        assert (RECORDINGS / fixture_id).is_dir()
+        return "import+delete roundtrip ok"
+
+    check(2, "bundle origins + rename roundtrip", _mgmt)
+    check(2, "export all formats (redacted)", _exports)
+    check(2, "secret gate blocks literal, allows env-based", _secret_gate)
+    check(2, "visual diff identical/changed/traversal", _visual)
+    check(2, "zip import + sacrificial delete", _zip_import_delete)
+
+
 def _not_implemented():
     raise SkipCheck("phase not implemented yet")
 
@@ -458,7 +602,7 @@ def _not_implemented():
 PHASES = [
     (0, "harness + snapshot", phase0),
     (1, "record/replay/scan on local fixture", phase1),
-    (2, "bundle mgmt, exports, secret gate, visual diff", _not_implemented),
+    (2, "bundle mgmt, exports, secret gate, visual diff", phase2),
     (3, "settings and tokens", _not_implemented),
     (4, "AI agent read-only + recording + pipeline", _not_implemented),
     (5, "full business flow + workflow 1-4 (gated)", _not_implemented),
