@@ -1101,6 +1101,123 @@ def phase6():
     check(6, "storage report + cleanup no-op", _storage)
 
 
+def phase7():
+    def _busy_guard():
+        gdir = RECORDINGS / "golden"
+        gdir.mkdir(parents=True, exist_ok=True)
+        (gdir / "e2e-slow.py").write_text(
+            'import time\ntime.sleep(25)\nprint("slow-done")\n', encoding="utf-8")
+        meta = {"name": "e2e-slow", "source_run_id": "e2e", "url": "", "note": "e2e slow",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "last_exit_code": None, "last_run_at": None,
+                "last_duration_s": None, "runs": 0}
+        (gdir / "e2e-slow.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        try:
+            r = httpx.post(BASE + "/api/golden/e2e-slow/run", timeout=30)
+            assert r.status_code == 200, r.text[:200]
+            deadline = time.time() + 30
+            running = False
+            while time.time() < deadline:
+                if get_status().get("replay_script_running"):
+                    running = True
+                    break
+                time.sleep(1)
+            assert running, "slow golden replay never showed running"
+            readonly_id = (load_state().get("bundles") or {}).get("readonly")
+            assert readonly_id, "run --phase 4 first"
+            blocked = httpx.post(f"{BASE}/api/bundles/{readonly_id}/api-test",
+                                 json={"mode": "regression"}, timeout=30)
+            assert blocked.status_code == 409, f"status={blocked.status_code}"
+            return "api-test blocked with 409 during replay"
+        finally:
+            try:
+                wait_replay_done(timeout=120, replay_id="golden:e2e-slow")
+            except Exception:
+                pass
+            for suffix in (".py", ".json", ".replay.log"):
+                (gdir / f"e2e-slow{suffix}").unlink(missing_ok=True)
+
+    def _host_guard():
+        r = httpx.get(BASE + "/api/record/status",
+                      headers={"Host": "evil.example"}, timeout=15)
+        assert r.status_code == 403, f"status={r.status_code}"
+        return "foreign Host rejected"
+
+    def _orphan_restart():
+        global _SERVER_PROC
+        if _SERVER_PROC is None:
+            raise SkipCheck("requires --spawn-server (harness-owned server)")
+        run_id = None
+        try:
+            r = httpx.post(BASE + "/api/agent/run", json={
+                "url": "https://amc-core-dev.tbn.co.th/index.html",
+                "task": ("งานอ่านอย่างเดียว ห้ามสร้าง/แก้ไข/ลบข้อมูลใด ๆ: login maker "
+                         "ด้วยบัญชีเดิมจากบทสนทนา -> Customer Overview -> อ่านจำนวนรายการทั้งหมด "
+                         "-> เปิดเมนู Customer อีกครั้ง อ่านจำนวนรายการอีกครั้ง -> รายงานตัวเลข"),
+                "max_steps": 60, "headed": True, "session": "continue",
+                "keep_browser_open": True}, timeout=30)
+            assert r.status_code == 200, r.text[:200]
+            run_id = r.json()["id"]
+            deadline = time.time() + 60
+            while time.time() < deadline:
+                if get_status().get("agent_running"):
+                    break
+                time.sleep(1)
+            # kill ONLY the server process (runner child must survive as orphan)
+            _SERVER_PROC.terminate()
+            _SERVER_PROC.wait(timeout=15)
+            _SERVER_PROC = None
+            time.sleep(3)
+            start_managed_server()
+            deadline = time.time() + 30
+            seen_orphan = False
+            while time.time() < deadline:
+                if get_status().get("orphan_count", 0) >= 1:
+                    seen_orphan = True
+                    break
+                time.sleep(2)
+            assert seen_orphan, "orphan not visible after restart"
+            stop_resp = httpx.post(BASE + "/api/agent/stop", timeout=60)
+            assert stop_resp.status_code == 200
+            deadline = time.time() + 60
+            while time.time() < deadline:
+                if get_status().get("orphan_count", 1) == 0:
+                    break
+                time.sleep(3)
+            assert get_status().get("orphan_count", 1) == 0, "orphan not cleared by stop"
+            return f"orphan seen+cleared run={run_id}"
+        finally:
+            # never leave a quota-burning runner behind
+            try:
+                runs_dir = RECORDINGS / "agent-runs"
+                for pf in runs_dir.glob("*.pid"):
+                    try:
+                        entry = json.loads(pf.read_text(encoding="utf-8"))
+                        pid = int(entry.get("runner_pid") or 0)
+                    except Exception:
+                        continue
+                    if pid:
+                        if os.name == "nt":
+                            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                                           capture_output=True, timeout=20)
+                        else:
+                            try:
+                                os.kill(pid, 9)
+                            except Exception:
+                                pass
+            except Exception:
+                pass
+            if _SERVER_PROC is None:
+                try:
+                    start_managed_server()
+                except Exception:
+                    pass
+
+    check(7, "busy guard: api-test 409 during golden replay", _busy_guard)
+    check(7, "foreign Host rejected", _host_guard)
+    check(7, "orphan visible after server kill+restart, cleared by stop", _orphan_restart)
+
+
 def _not_implemented():
     raise SkipCheck("phase not implemented yet")
 
@@ -1113,7 +1230,7 @@ PHASES = [
     (4, "AI agent read-only + recording + pipeline", phase4),
     (5, "full business flow + workflow 1-4 (gated)", phase5),
     (6, "api tests, loadtests, golden, schedules, storage", phase6),
-    (7, "resilience: busy guard, orphan restart, host guard", _not_implemented),
+    (7, "resilience: busy guard, orphan restart, host guard", phase7),
     (8, "report + restore + final state", _not_implemented),
 ]
 
