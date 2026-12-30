@@ -3,6 +3,7 @@ import copy
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -25,6 +26,7 @@ from recordweb.agent.presets import (
 )
 from recordweb.analyzer.catalog import build_catalog
 from recordweb.analyzer.redact import redact_entry, redact_text
+from recordweb.analyzer.secret_scan import scan_secrets
 from recordweb.analyzer.variables import find_variables
 from recordweb.bundle.reader import read_bundle
 from recordweb.exporter.render import render_export
@@ -63,6 +65,15 @@ class AgentStart(BaseModel):
     headed: bool = True
     session: str = "new"  # new | continue (saved AI session)
     keep_browser_open: bool = True  # leave Chrome window open after the run
+
+
+class GoldenCreate(BaseModel):
+    name: str = ""
+    note: str = ""
+
+
+class CleanupRequest(BaseModel):
+    older_than_days: int = 30
 
 
 class SettingsUpdate(BaseModel):
@@ -261,6 +272,27 @@ def _reap_stale_profile_chromes(recordings: Path) -> None:
                            capture_output=True, timeout=15)
         except Exception:
             pass
+
+
+def _path_size_and_mtime(p: Path):
+    """(total bytes, latest mtime) for a file or directory tree."""
+    total = 0
+    latest = 0.0
+    try:
+        if p.is_file():
+            st = p.stat()
+            return st.st_size, st.st_mtime
+        for root, _dirs, files in os.walk(p):
+            for f in files:
+                try:
+                    st = (Path(root) / f).stat()
+                except Exception:
+                    continue
+                total += st.st_size
+                latest = max(latest, st.st_mtime)
+    except Exception:
+        pass
+    return total, latest
 
 
 def _bundle_clicks_summary(bundle_dir, limit: int = 120) -> str:
@@ -869,8 +901,16 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
             raise HTTPException(404, str(exc))
         except ValueError as exc:
             raise HTTPException(400, str(exc))
-        return Response(content=data, media_type=media,
-                        headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+        _findings = scan_secrets(data.decode("utf-8", "replace")
+                                  if isinstance(data, bytes) else str(data))
+        _blocking = [f for f in _findings if f["severity"] == "blocking"]
+        if _blocking:
+            raise HTTPException(422, {"error": "secret_scan_blocked",
+                                      "findings": _blocking})
+        _headers = {"Content-Disposition": f'attachment; filename="{filename}"'}
+        if _findings:
+            _headers["X-Secret-Findings"] = str(len(_findings))
+        return Response(content=data, media_type=media, headers=_headers)
 
     def _scan_proc():
         proc = state.get("scan_proc")
@@ -1146,12 +1186,26 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
                                  "error": "AI ไม่ได้สร้างไฟล์สคริปต์ — กดปุ่มขั้น 2 เพื่อลองใหม่"}
             state["pipeline_proc"] = None
             return
-        if _agent_proc() is not None:
+        try:
+            waiting_done = bool(_agent_done_waiting())
+        except Exception:
+            waiting_done = False
+        if _agent_proc() is not None and not waiting_done:
             state["_pipeline_was_running"] = True
             return
-        if not state.get("_pipeline_was_running"):
+        if not state.get("_pipeline_was_running") and not waiting_done:
             return
         state["_pipeline_was_running"] = False
+        if waiting_done:
+            # Run finished but is only holding its Chrome window open:
+            # release it (STOP path closes Chrome) so the writer turn can
+            # use the profile right away instead of waiting for the user.
+            try:
+                _end_waiting_agent()
+            except Exception:
+                pass
+            _reap_detached_chrome()
+            _reap_stale_profile_chromes(recordings)
         run_id = state.get("agent_id")
         if not run_id or str(run_id).endswith("-script"):
             return
@@ -1719,8 +1773,14 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         script = runs_dir / f"{run_id}.py"
         if not script.is_file():
             script, _n = _build_run_export(run_id)
+        _findings = scan_secrets(script.read_text(encoding="utf-8", errors="replace"))
+        _blocking = [f for f in _findings if f["severity"] == "blocking"]
+        if _blocking:
+            raise HTTPException(422, {"error": "secret_scan_blocked",
+                                      "findings": _blocking})
+        _headers = {"X-Secret-Findings": str(len(_findings))} if _findings else {}
         return FileResponse(script, media_type="text/x-python",
-                            filename=script.name)
+                            filename=script.name, headers=_headers)
 
     @app.post("/api/agent-runs/{run_id}/ai-script")
     def agent_run_ai_script(run_id: str):
@@ -1762,8 +1822,50 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         script = recordings / "agent-runs" / f"{run_id}-ai.py"
         if not script.is_file():
             raise HTTPException(404, "AI script not found for this run")
+        _findings = scan_secrets(script.read_text(encoding="utf-8", errors="replace"))
+        _blocking = [f for f in _findings if f["severity"] == "blocking"]
+        if _blocking:
+            raise HTTPException(422, {"error": "secret_scan_blocked",
+                                      "findings": _blocking})
+        _headers = {"X-Secret-Findings": str(len(_findings))} if _findings else {}
         return FileResponse(script, media_type="text/x-python",
-                            filename=script.name)
+                            filename=script.name, headers=_headers)
+
+    def _start_script_replay(script, log_path, replay_id, count, cwd, on_done=None):
+        """Run a replay script `count` times in a background thread with
+        fresh env data per iteration (shared by run-script and golden)."""
+        def _loop():
+            started = time.monotonic()
+            last_rc = 1
+            try:
+                for i in range(count):
+                    with open(log_path, "ab") as lf:
+                        lf.write(f"\n=== replay {i + 1}/{count} {script.name} ===\n".encode("utf-8"))
+                        env = {**os.environ, "RW_TEST_RUN_INDEX": str(i),
+                               "RW_TEST_SEED": str(uuid.uuid4().int),
+                               "PYTHONUTF8": "1",
+                               "PYTHONIOENCODING": "utf-8"}
+                        proc_i = subprocess.Popen(
+                            [sys.executable, str(script)], cwd=str(cwd),
+                            stdout=lf, stderr=subprocess.STDOUT, env=env)
+                        state["replay_proc"] = proc_i
+                        last_rc = proc_i.wait()
+                        lf.write(f"=== replay {i + 1} exit {last_rc} ===\n".encode("utf-8"))
+            finally:
+                state["replay_proc"] = None
+                state["replay_active"] = False
+                if on_done is not None:
+                    try:
+                        on_done(last_rc, time.monotonic() - started)
+                    except Exception:
+                        pass
+
+        Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(log_path).write_bytes(b"")
+        state["replay_active"] = True
+        state["replay_id"] = replay_id
+        state["replay_log"] = str(log_path)
+        threading.Thread(target=_loop, daemon=True).start()
 
     @app.post("/api/agent-runs/{run_id}/run-script")
     def agent_run_replay(run_id: str, count: int = Query(default=1, ge=1, le=20)):
@@ -1787,32 +1889,198 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
             script, _n = _build_run_export(run_id)
         log_path = runs_dir / f"{run_id}-replay.log"
 
-        def _loop():
-            try:
-                for i in range(count):
-                    with open(log_path, "ab") as lf:
-                        lf.write(f"\n=== replay {i + 1}/{count} {script.name} ===\n".encode("utf-8"))
-                        env = {**os.environ, "RW_TEST_RUN_INDEX": str(i),
-                               "RW_TEST_SEED": str(uuid.uuid4().int),
-                               "PYTHONUTF8": "1",
-                               "PYTHONIOENCODING": "utf-8"}
-                        proc_i = subprocess.Popen(
-                            [sys.executable, str(script)], cwd=str(runs_dir),
-                            stdout=lf, stderr=subprocess.STDOUT, env=env)
-                        state["replay_proc"] = proc_i
-                        rc = proc_i.wait()
-                        lf.write(f"=== replay {i + 1} exit {rc} ===\n".encode("utf-8"))
-            finally:
-                state["replay_proc"] = None
-                state["replay_active"] = False
-
-        log_path.write_bytes(b"")
-        state["replay_active"] = True
-        state["replay_id"] = run_id
-        state["replay_log"] = str(log_path)
-        threading.Thread(target=_loop, daemon=True).start()
+        _start_script_replay(script, log_path, run_id, count, runs_dir)
         return {"started": True, "id": run_id, "script": script.name,
                 "count": count}
+
+    # ── Golden script library: verified rerun scripts kept permanently ──
+    def _golden_dir() -> Path:
+        d = recordings / "golden"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def _golden_name_ok(name) -> bool:
+        return bool(name) and ".." not in name and bool(
+            re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", name))
+
+    def _golden_meta_path(name: str) -> Path:
+        return _golden_dir() / f"{name}.json"
+
+    def _read_golden_meta(name: str):
+        try:
+            data = json.loads(_golden_meta_path(name).read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _write_golden_meta(meta: dict) -> None:
+        _golden_meta_path(meta["name"]).write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    @app.post("/api/agent-runs/{run_id}/golden")
+    def golden_create(run_id: str, body: GoldenCreate):
+        runs_dir = recordings / "agent-runs"
+        if not (runs_dir / f"{run_id}.json").is_file():
+            raise HTTPException(404, "agent run not found")
+        name = (body.name or "").strip() or run_id
+        if not _golden_name_ok(name):
+            raise HTTPException(400, "invalid golden name")
+        script = runs_dir / f"{run_id}-ai.py"
+        if not script.is_file():
+            script = runs_dir / f"{run_id}-recorded.py"
+        if not script.is_file():
+            script = runs_dir / f"{run_id}.py"
+        if not script.is_file():
+            script, _n = _build_run_export(run_id)
+        blocking = [f for f in scan_secrets(
+            script.read_text(encoding="utf-8", errors="replace"))
+            if f["severity"] == "blocking"]
+        if blocking:
+            raise HTTPException(422, {"error": "secret_scan_blocked",
+                                      "findings": blocking})
+        dest = _golden_dir() / f"{name}.py"
+        dest.write_bytes(script.read_bytes())
+        prev = _read_golden_meta(name) or {}
+        try:
+            run_data = json.loads((runs_dir / f"{run_id}.json").read_text(encoding="utf-8"))
+        except Exception:
+            run_data = {}
+        meta = {
+            "name": name,
+            "source_run_id": run_id,
+            "url": str(run_data.get("url") or "") if isinstance(run_data, dict) else "",
+            "note": (body.note or "").strip() or prev.get("note") or "",
+            "created_at": prev.get("created_at") or datetime.now(timezone.utc).isoformat(),
+            "last_exit_code": prev.get("last_exit_code"),
+            "last_run_at": prev.get("last_run_at"),
+            "last_duration_s": prev.get("last_duration_s"),
+            "runs": int(prev.get("runs") or 0),
+        }
+        _write_golden_meta(meta)
+        return {"name": name, "source_run_id": run_id, "script": dest.name}
+
+    @app.get("/api/golden")
+    def golden_list():
+        d = recordings / "golden"
+        if not d.is_dir():
+            return []
+        out = []
+        for f in sorted(d.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+            try:
+                meta = json.loads(f.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if isinstance(meta, dict) and meta.get("name"):
+                out.append(meta)
+        return out
+
+    @app.post("/api/golden/{name}/run")
+    def golden_run(name: str, count: int = Query(default=1, ge=1, le=20)):
+        if not _golden_name_ok(name):
+            raise HTTPException(404, "golden script not found")
+        _clear_waiting_agent()
+        rec = state.get("recorder")
+        if (rec is not None and rec.poll() is None) or _scan_proc() is not None \
+                or _agent_proc() is not None or _replay_active():
+            raise HTTPException(409, "a recording, scan, agent run or replay is already running")
+        script = _golden_dir() / f"{name}.py"
+        if not script.is_file():
+            raise HTTPException(404, "golden script not found")
+        log_path = _golden_dir() / f"{name}.replay.log"
+
+        def _done(rc, dur):
+            meta = _read_golden_meta(name)
+            if meta:
+                meta["last_exit_code"] = rc
+                meta["last_duration_s"] = round(dur, 1)
+                meta["last_run_at"] = datetime.now(timezone.utc).isoformat()
+                meta["runs"] = int(meta.get("runs") or 0) + count
+                _write_golden_meta(meta)
+
+        _start_script_replay(script, log_path, f"golden:{name}", count,
+                             _golden_dir(), on_done=_done)
+        return {"started": True, "id": name, "script": script.name, "count": count}
+
+    @app.delete("/api/golden/{name}")
+    def golden_delete(name: str):
+        if not _golden_name_ok(name):
+            raise HTTPException(404, "golden script not found")
+        if _replay_active() and state.get("replay_id") == f"golden:{name}":
+            raise HTTPException(409, "this golden script is currently running")
+        d = recordings / "golden"
+        removed = False
+        for suffix in (".py", ".json", ".replay.log"):
+            f = d / f"{name}{suffix}"
+            if f.exists():
+                f.unlink()
+                removed = True
+        if not removed:
+            raise HTTPException(404, "golden script not found")
+        return {"deleted": True, "id": name}
+
+    @app.get("/api/recordings/storage")
+    def recordings_storage():
+        bundles = []
+        total = 0
+        for d in sorted(recordings.glob("*.record")):
+            if not d.is_dir():
+                continue
+            size, mtime = _path_size_and_mtime(d)
+            total += size
+            bundles.append({"id": d.name, "bytes": size, "modified_at": mtime})
+        runs_bytes = 0
+        runs_dir = recordings / "agent-runs"
+        if runs_dir.is_dir():
+            for f in runs_dir.iterdir():
+                if f.is_file():
+                    try:
+                        runs_bytes += f.stat().st_size
+                    except Exception:
+                        pass
+        golden_path = recordings / "golden"
+        golden_bytes = _path_size_and_mtime(golden_path)[0] if golden_path.is_dir() else 0
+        return {"total_bytes": total + runs_bytes, "bundles": bundles,
+                "agent_runs_bytes": runs_bytes, "golden_bytes": golden_bytes}
+
+    @app.post("/api/recordings/cleanup")
+    def recordings_cleanup(body: CleanupRequest):
+        rec = state.get("recorder")
+        if (rec is not None and rec.poll() is None) or _scan_proc() is not None \
+                or _agent_proc() is not None or _replay_active():
+            raise HTTPException(409, "a recording, scan, agent run or replay is already running")
+        days = min(max(int(body.older_than_days or 30), 1), 3650)
+        cutoff = time.time() - days * 86400
+        deleted_bundles = 0
+        deleted_files = 0
+        freed = 0
+        for d in list(recordings.glob("*.record")):
+            if not d.is_dir():
+                continue
+            size, mtime = _path_size_and_mtime(d)
+            if mtime and mtime < cutoff:
+                shutil.rmtree(d, ignore_errors=True)
+                if not d.exists():
+                    deleted_bundles += 1
+                    freed += size
+        runs_dir = recordings / "agent-runs"
+        if runs_dir.is_dir():
+            for f in list(runs_dir.iterdir()):
+                if not f.is_file() or not f.name.startswith("run-"):
+                    continue
+                try:
+                    st = f.stat()
+                except Exception:
+                    continue
+                if st.st_mtime < cutoff:
+                    size = st.st_size
+                    try:
+                        f.unlink()
+                        deleted_files += 1
+                        freed += size
+                    except Exception:
+                        pass
+        return {"deleted_bundles": deleted_bundles, "deleted_files": deleted_files,
+                "freed_bytes": freed, "older_than_days": days}
 
     @app.delete("/api/agent-runs/{run_id}")
     def agent_run_delete(run_id: str):

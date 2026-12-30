@@ -42,6 +42,11 @@
         </div>
       </div>
       <ul id="bundle-list" class="bundle-list"></ul>
+      <div class="storage-line muted small" id="storage-line">พื้นที่บันทึก: …</div>
+      <div class="row small">
+        <button id="storage-refresh" class="btn ghost" type="button" title="คำนวณพื้นที่บันทึกอีกครั้ง">⟳ พื้นที่</button>
+        <button id="storage-cleanup" class="btn ghost" type="button" title="ลบ bundle และไฟล์รอบเก่ากว่า 30 วัน (ไม่แตะเซสชัน/โปรไฟล์/คลังทอง)">ล้างเก่ากว่า 30 วัน</button>
+      </div>
     </section>
   </aside>
 
@@ -148,6 +153,14 @@
         <button id="wf-replay" class="btn ghost" type="button" title="รันสคริปต์ซ้ำด้วยข้อมูลทดสอบใหม่ ผ่าน browser-use Repl">3 ▶ รันซ้ำข้อมูลใหม่</button>
         <label class="muted small">รอบ <input id="wf-replay-count" class="input" type="number" min="1" max="20" value="1" style="width:4rem;display:inline-block;padding:.15rem .35rem" title="จำนวนรอบที่จะรันซ้ำ (ข้อมูลทดสอบถูกสุ่มใหม่ทุกรอบ)"></label>
         <button id="wf-help" class="btn ghost" type="button" title="ให้ AI สำรวจและทำ flow ใหม่เมื่อ UI เปลี่ยนหรือสคริปต์พัง">4 🧭 ให้ AI ช่วยแก้</button>
+      </div>
+      <div id="golden-panel" class="agent-chat">
+        <div class="agent-result-head">🏆 คลังสคริปต์ทอง <span class="muted small">(สคริปต์ที่ผ่านการรันยืนยันแล้ว กดรันซ้ำได้ทุกเมื่อ)</span></div>
+        <div class="row small">
+          <button id="golden-add" class="btn ghost" type="button" title="เก็บสคริปต์ของรอบล่าสุด/รอบที่กำลังดูเข้าคลังทอง">＋ เก็บรอบปัจจุบัน</button>
+          <button id="golden-refresh" class="btn ghost" type="button" title="โหลดคลังทองใหม่">⟳</button>
+        </div>
+        <div id="golden-list" class="muted small">ยังไม่มีสคริปต์ในคลัง</div>
       </div>
       <pre id="replay-log" hidden></pre>
       <div id="evidence-panel" class="agent-chat" hidden>

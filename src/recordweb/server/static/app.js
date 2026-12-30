@@ -1430,7 +1430,7 @@ async function pollStatus() {
         lastAgentResultSig = "";
       }
       if (agentWasRunning && !s.agent_running) { // refresh agent entries + chat history
-        loadBundles(); loadAgentTranscript();
+        loadBundles(); loadAgentTranscript(); loadGolden();
         const sf = s.agent_result && s.agent_result.script_file;
         if (sf && String(sf).endsWith("-ai.py")) {
           const targetId = String(sf).replace(/-ai\.py$/, "");
@@ -1673,6 +1673,98 @@ if (bundleFilterSel) {
   });
 }
 $("#refresh").onclick = loadBundles;
+
+function fmtBytes(n) {
+  if (!n) return "0 B";
+  const u = ["B", "KB", "MB", "GB"];
+  let i = 0; let v = n;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return `${v.toFixed(i ? 1 : 0)} ${u[i]}`;
+}
+async function loadStorage() {
+  const el = $("#storage-line"); if (!el) return;
+  try {
+    const r = await apiFetch("/api/recordings/storage");
+    if (!r.ok) return;
+    const s = await r.json();
+    el.textContent = `พื้นที่บันทึก: ${fmtBytes(s.total_bytes)} (${(s.bundles || []).length} bundle)`;
+  } catch (_) {}
+}
+async function loadGolden() {
+  const list = $("#golden-list"); if (!list) return;
+  try {
+    const r = await apiFetch("/api/golden");
+    if (!r.ok) return;
+    const items = await r.json();
+    list.textContent = "";
+    if (!items.length) {
+      list.textContent = "ยังไม่มีสคริปต์ในคลัง — กด “＋ เก็บรอบปัจจุบัน” หลังรันสำเร็จ";
+      return;
+    }
+    for (const g of items) {
+      const row = document.createElement("div");
+      row.className = "golden-row";
+      const exitTxt = g.last_exit_code === null || g.last_exit_code === undefined
+        ? "ยังไม่เคยรัน" : (g.last_exit_code === 0 ? "✓ ผ่าน" : `✗ exit ${g.last_exit_code}`);
+      row.textContent = `${g.name} — ${exitTxt} · รันแล้ว ${g.runs || 0} ครั้ง${g.note ? " · " + g.note : ""}`;
+      const runBtn = document.createElement("button");
+      runBtn.className = "btn ghost"; runBtn.type = "button"; runBtn.textContent = "▶ รัน";
+      runBtn.onclick = async () => {
+        setBusy(runBtn, true, "กำลังเริ่ม…");
+        try {
+          const rr = await apiFetch(`/api/golden/${encodeURIComponent(g.name)}/run`, { method: "POST" });
+          toast(rr.ok ? "เริ่มรันสคริปต์ทองแล้ว (ดู replay log ด้านบน)" : "รันไม่สำเร็จ: " + (await rr.text()));
+        } finally { setBusy(runBtn, false); }
+      };
+      const delBtn = document.createElement("button");
+      delBtn.className = "btn ghost"; delBtn.type = "button"; delBtn.textContent = "ลบ";
+      delBtn.onclick = async () => {
+        if (!confirm(`ลบสคริปต์ทอง ${g.name}?`)) return;
+        const rr = await apiFetch(`/api/golden/${encodeURIComponent(g.name)}`, { method: "DELETE" });
+        toast(rr.ok ? "ลบแล้ว" : "ลบไม่สำเร็จ: " + (await rr.text()));
+        loadGolden();
+      };
+      row.append(" ", runBtn, " ", delBtn);
+      list.appendChild(row);
+    }
+  } catch (_) {}
+}
+const storageRefreshBtn = $("#storage-refresh");
+if (storageRefreshBtn) storageRefreshBtn.onclick = loadStorage;
+const storageCleanupBtn = $("#storage-cleanup");
+if (storageCleanupBtn) storageCleanupBtn.onclick = async () => {
+  if (!confirm("ลบ bundle และไฟล์รอบเก่ากว่า 30 วัน? (ไม่แตะเซสชัน AI, โปรไฟล์ และคลังทอง)")) return;
+  setBusy(storageCleanupBtn, true, "กำลังล้าง…");
+  try {
+    const r = await apiFetch("/api/recordings/cleanup", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ older_than_days: 30 }),
+    });
+    const d = await r.json().catch(() => ({}));
+    toast(r.ok ? `ล้างแล้ว ${d.deleted_bundles || 0} bundle, ${d.deleted_files || 0} ไฟล์ (คืน ${fmtBytes(d.freed_bytes || 0)})`
+               : "ล้างไม่สำเร็จ: " + JSON.stringify(d));
+  } finally { setBusy(storageCleanupBtn, false); }
+  loadStorage(); loadBundles();
+};
+const goldenAddBtn = $("#golden-add");
+if (goldenAddBtn) goldenAddBtn.onclick = async () => {
+  const target = viewingRunId || latestAgentRunId;
+  if (!target || String(target).endsWith("-script")) {
+    toast("ยังไม่มีรอบล่าสุดให้เก็บ — รันงานให้สำเร็จก่อน");
+    return;
+  }
+  setBusy(goldenAddBtn, true, "กำลังเก็บ…");
+  try {
+    const r = await apiFetch(`/api/agent-runs/${encodeURIComponent(target)}/golden`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    toast(r.ok ? "เก็บเข้าคลังทองแล้ว" : "เก็บไม่สำเร็จ: " + (await r.text()));
+  } finally { setBusy(goldenAddBtn, false); }
+  loadGolden();
+};
+const goldenRefreshBtn = $("#golden-refresh");
+if (goldenRefreshBtn) goldenRefreshBtn.onclick = loadGolden;
 const modelPresetsEl = $("#model-presets");
 if (modelPresetsEl) modelPresetsEl.addEventListener("click", (e) => {
   const card = e.target.closest(".model-card");
@@ -1733,3 +1825,5 @@ document.addEventListener("keydown", (e) => {
 setInterval(pollStatus, 3000);
 pollStatus();
 loadBundles();
+loadStorage();
+loadGolden();
