@@ -19,7 +19,7 @@ function renderPipeDetail() {
   const lines = {
     record: ["บันทึกขณะรัน", `ไฟล์บันทึก: ${p.recorded || "—"}`, `รอบ: ${p.run_id || "—"}`, `เริ่มไปป์ไลน์: ${p.started_at || "—"}`],
     generate: ["สร้างสคริปต์", `codegen (พร้อมใช้ทันที): ${p.recorded || "—"}`, `AI เขียนสคริปต์: ${p.ai_script || "ยังไม่ได้สร้าง"}`, `รอบสร้าง: ${p.attempts || 0}`],
-    verify: ["ยืนยันสคริปต์", p.verified ? `ยืนยันแล้ว ✓ ${p.verified_at || ""}` : bg === "verifying" ? "กำลังรันยืนยันบนเว็บจริง…" : bg === "repairing" ? "ยืนยันไม่ผ่าน กำลังซ่อม…" : bg === "queued" ? "รอยืนยันเบื้องหลัง…" : (p.error || "ยังไม่ยืนยัน")],
+    verify: ["ยืนยันสคริปต์", p.verified ? `ยืนยันแล้ว ✓ ${p.verified_at || ""}${p.level ? ` (${p.level})` : ""}` : bg === "verifying" ? "กำลังตรวจ locator และเล่น API ซ้ำเบื้องหลัง…" : bg === "repairing" ? "ยืนยันไม่ผ่าน กำลังซ่อม…" : bg === "queued" ? "รอยืนยันเบื้องหลัง…" : (p.error || "ยังไม่ยืนยัน")],
     repair: ["ซ่อมอัตโนมัติ", `ซ่อมไปแล้ว: ${p.repair_attempts || 0} รอบ`, bg === "repairing" ? "กำลังให้ AI แก้สคริปต์…" : p.verified ? ((p.repair_attempts || 0) > 0 ? "ซ่อมจนผ่าน ✓" : "ไม่ต้องซ่อม (ผ่านรอบแรก)") : (p.repair_attempts || 0) > 0 ? "ซ่อมครบแล้วยังไม่ผ่าน" : "ยังไม่ต้องซ่อม"],
     ready: ["พร้อมรัน", `ตัวหลักที่จะใช้: ${p.verified && p.recorded ? p.recorded : (p.ai_script || p.recorded || "—")}`, p.verified ? "ยืนยันแล้ว ✓ กดปุ่มขั้น 3 ได้เลย" : "กดปุ่มขั้น 3 เพื่อลองรัน หรือรอรอบยืนยันเบื้องหลังจนเสร็จ"],
   };

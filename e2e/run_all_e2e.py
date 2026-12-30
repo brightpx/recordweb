@@ -821,7 +821,12 @@ def phase4():
         while time.time() < deadline and not marker.is_file():
             time.sleep(5)
         assert marker.is_file(), "codegen not verified within 600s after ready"
-        return f"ready-immediately verified repairs={pipe.get('repair_attempts')}"
+        _level = ""
+        try:
+            _level = json.loads(marker.read_text(encoding="utf-8")).get("level") or ""
+        except Exception:
+            pass
+        return f"ready-immediately verified level={_level} repairs={pipe.get('repair_attempts')}"
 
     def _transcript():
         _require_not_latched()

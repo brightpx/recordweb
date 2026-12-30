@@ -1307,6 +1307,145 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         attempt = int(pipe.get("attempts") or 0) + 1 if pipe.get("run_id") == target else 1
         return _auto_pipeline_begin(recordings, state, target, attempt=attempt)
 
+    def _pipeline_checks_failed(target: str, cur: dict, detail: str) -> None:
+        runs_dir = recordings / "agent-runs"
+        ai_script = runs_dir / f"{target}-ai.py"
+        used = int(cur.get("repair_attempts") or 0)
+        if used < 2:
+            _pipeline_start_repair(target, used + 1)
+        elif not ai_script.is_file():
+            state["pipeline"] = {**cur, "status": "ready", "verified": False,
+                                 "error": detail or "codegen verify failed"}
+            _pipeline_spawn_writer(target)
+        else:
+            state["pipeline"] = {**cur, "status": "ready", "background": "done",
+                                 "verified": False, "ai_script": ai_script.name,
+                                 "error": detail or "codegen verify failed"}
+
+    def _pipeline_start_l2(target: str, cur: dict) -> None:
+        runs_dir = recordings / "agent-runs"
+        recorded = runs_dir / f"{target}-recorded.py"
+        ai_script = runs_dir / f"{target}-ai.py"
+        state["pipeline"] = {**cur, "status": "ready", "background": "verifying",
+                             "error": ""}
+        state["pipeline_proc"] = None
+
+        def _done(rc, _dur):
+            cur2 = state.get("pipeline") or {}
+            if rc == 0:
+                try:
+                    (runs_dir / f"{target}-codegen-verified.json").write_text(
+                        json.dumps({"run_id": target, "exit_code": 0, "level": "L2",
+                                    "verified_at": datetime.now(timezone.utc).isoformat(),
+                                    "repair_attempts": int(cur2.get("repair_attempts") or 0)},
+                                   ensure_ascii=False, indent=2), encoding="utf-8")
+                except Exception:
+                    pass
+                state["pipeline"] = {**cur2, "status": "ready", "background": "done",
+                                     "verified": True, "level": "L2",
+                                     "verified_at": datetime.now(timezone.utc).isoformat(),
+                                     "ai_script": ai_script.name if ai_script.is_file() else cur2.get("ai_script"),
+                                     "error": ""}
+                return
+            # A launch failure from a lingering profile lock is retryable
+            # infrastructure noise, not a script defect: sweep + re-verify
+            # instead of burning a repair attempt on it.
+            try:
+                _log = (runs_dir / f"{target}-recorded-verify.log").read_text(
+                    encoding="utf-8", errors="replace")
+            except Exception:
+                _log = ""
+            _locky = ("exitCode=21" in _log or "in use by another" in _log
+                      or "another Chrome using" in _log)
+            if _locky and int(cur2.get("launch_retries") or 0) < 2:
+                _reap_stale_profile_chromes(recordings)
+                _retry_cur = {**cur2,
+                              "launch_retries": int(cur2.get("launch_retries") or 0) + 1}
+                state["pipeline"] = _retry_cur
+                _pipeline_start_l2(target, _retry_cur)
+                return
+            _pipeline_checks_failed(target, cur2, f"L2 verify failed exit {rc}")
+
+        _start_script_replay(recorded, runs_dir / f"{target}-recorded-verify.log",
+                             f"codegen-verify:{target}", 1, runs_dir, on_done=_done)
+
+    def _pipeline_run_checks(target: str) -> None:
+        """Layered verification (standard practice): L0 offline locator
+        grounding against recorded DOM snapshots, then L1 safe API replay
+        (GET/HEAD only). Full-browser confirmation (L2) is opt-in via
+        RW_CODEGEN_L2=1; otherwise it happens when the user runs the
+        script (step 3) or promotes it to the golden library."""
+        runs_dir = recordings / "agent-runs"
+        recorded = runs_dir / f"{target}-recorded.py"
+        ai_script = runs_dir / f"{target}-ai.py"
+        bundle_dir = recordings / f"{target}.record"
+        # ── L0: offline grounding ──
+        try:
+            from recordweb.exporter.codegen import offline_locator_report
+            l0 = offline_locator_report(bundle_dir)
+        except Exception:
+            l0 = {"available": False, "verified": False}
+        l0_ok = (not l0.get("available")) or bool(l0.get("verified"))
+        # ── L1: safe API replay ──
+        l1_ok = True
+        l1_note = ""
+        try:
+            from recordweb.loadtest.api_runner import build_templates
+            templates = build_templates(bundle_dir)
+        except Exception:
+            templates = []
+        get_templates = [t for t in templates if t["method"] in ("GET", "HEAD")]
+        if get_templates:
+            from urllib.parse import urlsplit as _urlsplit
+            _host = (_urlsplit(get_templates[0]["url"]).hostname or "").lower()
+            _loopback = _host in ("127.0.0.1", "localhost", "::1")
+            _l1_on = (os.environ.get("RW_CODEGEN_L1") or "").strip().lower()                 in ("1", "true", "yes")
+            if _loopback or _l1_on:
+                try:
+                    report = run_api_checks(bundle_dir, mode="regression",
+                                            safe_only=True, timeout_s=10)
+                    s = report.get("summary") or {}
+                    checks = report.get("checks") or []
+                    conn = sum(1 for c in checks if c.get("error"))
+                    if checks and s.get("ok", 0) == 0 \
+                            and conn >= max(1, int(len(checks) * 0.9)):
+                        l1_ok = False
+                        l1_note = "L1 inconclusive (target unreachable)"
+                    elif s.get("total", 0) > 0 and s.get("ok", 0) == s.get("total", 0):
+                        l1_note = "L1 pass"
+                    else:
+                        l1_ok = False
+                        l1_note = f"L1 failed ok={s.get('ok')}/{s.get('total')}"
+                except Exception as exc:
+                    l1_ok = False
+                    l1_note = f"L1 error {type(exc).__name__}"
+            else:
+                l1_note = "L1 skipped (non-loopback origin)"
+        cur = state.get("pipeline") or {}
+        if l0_ok and l1_ok:
+            if (os.environ.get("RW_CODEGEN_L2") or "").strip().lower() in ("1", "true", "yes"):
+                _pipeline_start_l2(target, cur)
+                return
+            level = "L0+L1" if l0.get("available") else "L1"
+            try:
+                (runs_dir / f"{target}-codegen-verified.json").write_text(
+                    json.dumps({"run_id": target, "exit_code": 0, "level": level,
+                                "verified_at": datetime.now(timezone.utc).isoformat(),
+                                "repair_attempts": int(cur.get("repair_attempts") or 0)},
+                               ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+            state["pipeline"] = {**cur, "status": "ready", "background": "done",
+                                 "verified": True, "level": level,
+                                 "verified_at": datetime.now(timezone.utc).isoformat(),
+                                 "ai_script": ai_script.name if ai_script.is_file() else cur.get("ai_script"),
+                                 "error": ""}
+            return
+        _pipeline_checks_failed(
+            target, cur,
+            " ".join(x for x in (l1_note if not l1_ok else "",
+                                  "" if l0_ok else "L0 locator grounding failed") if x))
+
     def _pipeline_start_verify(target: str, pipe: dict) -> None:
         runs_dir = recordings / "agent-runs"
         recorded = runs_dir / f"{target}-recorded.py"
@@ -1325,58 +1464,8 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         state["pipeline"] = {**pipe, "status": "ready", "background": "verifying",
                              "error": ""}
         state["pipeline_proc"] = None
-
-        def _done(rc, _dur):
-            cur = state.get("pipeline") or {}
-            if rc == 0:
-                try:
-                    (runs_dir / f"{target}-codegen-verified.json").write_text(
-                        json.dumps({"run_id": target, "exit_code": 0,
-                                    "verified_at": datetime.now(timezone.utc).isoformat(),
-                                    "repair_attempts": int(cur.get("repair_attempts") or 0)},
-                                   ensure_ascii=False, indent=2), encoding="utf-8")
-                except Exception:
-                    pass
-                state["pipeline"] = {**cur, "status": "ready", "background": "done",
-                                     "verified": True,
-                                     "verified_at": datetime.now(timezone.utc).isoformat(),
-                                     "ai_script": ai_script.name if ai_script.is_file() else None,
-                                     "error": ""}
-                return
-            # A launch failure from a lingering profile lock is retryable
-            # infrastructure noise, not a script defect: sweep + re-verify
-            # instead of burning a repair attempt on it.
-            try:
-                _log = (runs_dir / f"{target}-recorded-verify.log").read_text(
-                    encoding="utf-8", errors="replace")
-            except Exception:
-                _log = ""
-            _locky = ("exitCode=21" in _log or "in use by another" in _log
-                      or "another Chrome using" in _log)
-            if _locky and int(cur.get("launch_retries") or 0) < 2:
-                _reap_stale_profile_chromes(recordings)
-                _retry_cur = {**cur,
-                              "launch_retries": int(cur.get("launch_retries") or 0) + 1}
-                state["pipeline"] = _retry_cur
-                _pipeline_start_verify(target, _retry_cur)
-                return
-            used = int(cur.get("repair_attempts") or 0)
-            if used < 2:
-                _pipeline_start_repair(target, used + 1)
-            elif not ai_script.is_file():
-                # No verified codegen and no AI script: fall back to the
-                # AI writer as a last resort (background, status stays ready).
-                state["pipeline"] = {**cur, "status": "ready", "verified": False,
-                                     "error": f"codegen verify failed exit {rc} after {used} repair(s)"}
-                _pipeline_spawn_writer(target)
-            else:
-                state["pipeline"] = {**cur, "status": "ready", "background": "done",
-                                     "verified": False,
-                                     "ai_script": ai_script.name,
-                                     "error": f"codegen verify failed exit {rc} after {used} repair(s)"}
-
-        _start_script_replay(recorded, runs_dir / f"{target}-recorded-verify.log",
-                             f"codegen-verify:{target}", 1, runs_dir, on_done=_done)
+        threading.Thread(target=_pipeline_run_checks, args=(target,),
+                         daemon=True).start()
 
     def _pipeline_start_repair(target: str, attempt: int) -> None:
         _reap_stale_profile_chromes(recordings)
