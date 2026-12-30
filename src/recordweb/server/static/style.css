@@ -96,7 +96,7 @@ textarea.input{font-family:inherit;resize:vertical}
 .session-info{font-size:.8rem;color:var(--muted);background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:.4rem .6rem;margin:.35rem 0}
 .session-info.saved{color:var(--good);border-color:rgba(52,211,153,.35)}
 .session-info.saved.pending{color:var(--warn);border-color:rgba(251,191,36,.4)}
-#agent-log,#replay-log{height:min(58vh,620px);overflow:auto;font-size:.8rem;line-height:1.55;background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:.6rem .7rem;white-space:pre-wrap;word-break:break-word}
+#agent-log,#replay-log{height:auto;max-height:min(58vh,620px);overflow:auto;font-size:.8rem;line-height:1.55;background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:.6rem .7rem;white-space:pre-wrap;word-break:break-word}
 .workflow-bar{display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;margin:.4rem 0}
 .golden-row{padding:.3rem 0;display:flex;gap:.4rem;align-items:center;flex-wrap:wrap}
 .export-group{display:inline-flex;gap:.35rem;align-items:center;flex-wrap:wrap}
