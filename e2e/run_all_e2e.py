@@ -1218,6 +1218,35 @@ def phase7():
     check(7, "orphan visible after server kill+restart, cleared by stop", _orphan_restart)
 
 
+def phase8():
+    def _report():
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        path = REPORTS / f"{ts}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        doc = {"generated_at": datetime.now(timezone.utc).isoformat(),
+               "base": BASE, "results": RESULTS}
+        path.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+        return f"report={path.name} checks={len(RESULTS)}"
+
+    def _final_state():
+        st = get_status()
+        assert not st.get("agent_running")
+        assert not st.get("replay_script_running")
+        assert not st.get("scan_running")
+        assert not st.get("browser_replay_running")
+        assert st.get("orphan_count", 0) == 0, f"orphans={st.get('orphan_count')}"
+        return "no background jobs, orphans=0"
+
+    def _restore():
+        ok = restore_snapshot()
+        assert ok, "no snapshot to restore (run phase 0 first)"
+        return "snapshot restored"
+
+    check(8, "write e2e report", _report)
+    check(8, "final state clean", _final_state)
+    check(8, "restore snapshot", _restore)
+
+
 def _not_implemented():
     raise SkipCheck("phase not implemented yet")
 
@@ -1231,7 +1260,7 @@ PHASES = [
     (5, "full business flow + workflow 1-4 (gated)", phase5),
     (6, "api tests, loadtests, golden, schedules, storage", phase6),
     (7, "resilience: busy guard, orphan restart, host guard", phase7),
-    (8, "report + restore + final state", _not_implemented),
+    (8, "report + restore + final state", phase8),
 ]
 
 
