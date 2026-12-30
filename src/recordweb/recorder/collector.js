@@ -68,12 +68,38 @@
   };
   const describe = (el) => {
     if (!el || !(el instanceof Element)) return {};
+    let labelText;
+    try {
+      const labs = [];
+      if (el.labels) for (const l of el.labels) labs.push((l.innerText || "").trim());
+      const lb = el.getAttribute("aria-labelledby");
+      if (lb) for (const lid of lb.split(/\s+/)) {
+        const n = document.getElementById(lid);
+        if (n) labs.push((n.innerText || n.textContent || "").trim());
+      }
+      labelText = labs.filter(Boolean).join(" ").trim().slice(0, 80) || undefined;
+    } catch (e) { labelText = undefined; }
+    const typeAttr = (el.getAttribute("type") || "").toLowerCase();
+    const role = el.getAttribute("role")
+      || (el.tagName === "BUTTON" ? "button"
+        : el.tagName === "A" && el.hasAttribute("href") ? "link"
+        : el.tagName === "SELECT" ? "combobox"
+        : el.tagName === "INPUT" && ["button", "submit", "reset"].includes(typeAttr) ? "button"
+        : (el.tagName === "INPUT" || el.tagName === "TEXTAREA") ? "textbox"
+        : undefined);
     return {
       tag: el.tagName.toLowerCase(),
       id: el.id || undefined,
       name: el.getAttribute("name") || undefined,
       css: cssFor(el),
       text: (el.innerText || "").trim().slice(0, 80) || undefined,
+      role,
+      ariaLabel: el.getAttribute("aria-label") || undefined,
+      label: labelText,
+      placeholder: el.getAttribute("placeholder") || undefined,
+      testId: el.getAttribute("data-testid") || el.getAttribute("data-test-id")
+        || el.getAttribute("data-test") || undefined,
+      type: typeAttr || undefined,
     };
   };
   document.addEventListener("click", (e) => {

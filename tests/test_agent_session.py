@@ -2303,6 +2303,26 @@ def test_make_agent_uses_cdp_url_when_recording(monkeypatch):
     assert "user_data_dir" not in captured["browser_kwargs"]
 
 
+def test_sanitize_script_secrets_replaces_password_literals():
+    code = (
+        "import os\n"
+        'MAKER_PASSWORD = "hunter2secret-value"\n'
+        'pw = os.environ.get("RW_MAKER_PASSWORD", "")\n'
+        'print("ok")\n'
+    )
+    out = runner._sanitize_script_secrets(code)
+    assert "hunter2secret-value" not in out
+    assert 'os.environ.get("RW_MAKER_PASSWORD", "")' in out
+    # env-based line untouched and code still compiles
+    assert 'os.environ.get("RW_MAKER_PASSWORD", "")' in out
+    compile(out, "sanitized.py", "exec")
+    from recordweb.analyzer.secret_scan import blocking_findings
+    assert blocking_findings(out) == []
+    # selector strings mentioning password must not be mangled
+    sel_code = 'page.locator("#passwordInput").fill(password)\n'
+    assert runner._sanitize_script_secrets(sel_code) == sel_code
+
+
 def test_run_task_records_and_stops_recorder(tmp_path, monkeypatch):
     session_dir = tmp_path / "agent-session"
     made, _, _ = _patch_runner(monkeypatch)

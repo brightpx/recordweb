@@ -45,6 +45,16 @@ def test_thai_id_without_id_context_is_warn_only():
     assert blocking_findings(id_text), "id-context thai number must block"
 
 
+def test_password_labels_and_selectors_are_not_blocked():
+    text = (
+        'fill_field_any(page, ["Password", "รหัสผ่าน"], password)\n'
+        'page.locator("#passwordInput").fill(password)\n'
+        'page.wait_for_selector("input[type=\'password\']", state="visible", timeout=5000)\n'
+        'page.locator("input[type=\'password\']").press("Enter")\n'
+    )
+    assert blocking_findings(text) == []
+
+
 def test_scan_clean_code_has_no_blocking_findings():
     valid = _thai_id_with_check_digit("110370012345")
     bad_check = valid[:-1] + str((int(valid[-1]) + 1) % 10)

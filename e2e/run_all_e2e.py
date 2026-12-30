@@ -926,12 +926,14 @@ def phase5():
         run_id = full_box.get("run_id") or (load_state().get("runs") or {}).get("full")
         assert run_id
         lst = httpx.get(f"{BASE}/api/agent-runs/{run_id}/evidence", timeout=30)
-        files = lst.json() if lst.status_code == 200 else []
+        files = (lst.json().get("files") if isinstance(lst.json(), dict)
+                 else lst.json()) if lst.status_code == 200 else []
         if not files:
             c = httpx.post(f"{BASE}/api/agent-runs/{run_id}/evidence/collect", timeout=60)
             assert c.status_code == 200, c.text[:200]
             lst = httpx.get(f"{BASE}/api/agent-runs/{run_id}/evidence", timeout=30)
-            files = lst.json() if lst.status_code == 200 else []
+            files = (lst.json().get("files") if isinstance(lst.json(), dict)
+                 else lst.json()) if lst.status_code == 200 else []
         assert files, "no evidence files"
         first = files[0]
         name = first.get("path") or first.get("name") or first.get("file") or ""
@@ -984,19 +986,26 @@ def phase5():
         task = (f"ไฟล์ {broken} ถูกตั้งใจทำให้พัง (มี raise SystemExit(3) ท้ายไฟล์) "
                 "ให้ลบส่วนที่ทำให้พังออก แก้ไฟล์นั้นโดยตรง แล้วรันไฟล์นั้นซ้ำหนึ่งครั้งเพื่อยืนยันว่าจบแบบ exit 0 "
                 "ห้ามแตะไฟล์อื่นและห้ามสร้างข้อมูลรายการอื่นในระบบเป้าหมาย")
-        r = httpx.post(BASE + "/api/agent/run", json={
-            "url": "https://amc-core-dev.tbn.co.th/index.html", "task": task,
-            "max_steps": 30, "headed": False, "session": "continue",
-            "keep_browser_open": False}, timeout=30)
-        assert r.status_code == 200, r.text[:200]
-        try:
-            rec = wait_agent_done(r.json()["id"], timeout=900)
-        except AssertionError:
-            _stop_agent_twice()
-            raise
-        if _latch_if_quota(rec) and not rec.get("successful"):
+        rec = None
+        for attempt in range(2):
+            r = httpx.post(BASE + "/api/agent/run", json={
+                "url": "https://amc-core-dev.tbn.co.th/index.html", "task": task,
+                "max_steps": 30, "headed": False, "session": "continue",
+                "keep_browser_open": False}, timeout=30)
+            assert r.status_code == 200, r.text[:200]
+            try:
+                rec = wait_agent_done(r.json()["id"], timeout=900)
+            except AssertionError:
+                _stop_agent_twice()
+                raise
+            err = str((rec or {}).get("error") or "")
+            if "another Chrome" in err and attempt == 0:
+                time.sleep(10)
+                continue
+            break
+        if _latch_if_quota(rec) and not (rec or {}).get("successful"):
             raise SkipCheck("provider quota/limit reached (latched)")
-        assert rec.get("successful"), "help-fix agent did not succeed"
+        assert rec and rec.get("successful"), "help-fix agent did not succeed"
         return "help-fix continue task completed"
 
     def _logout():

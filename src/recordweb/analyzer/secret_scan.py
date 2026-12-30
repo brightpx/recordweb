@@ -41,6 +41,27 @@ def scan_secrets(text) -> list[dict]:
         if _PASSWORD_WORD_RE.search(line):
             for m in _QUOTED_RE.finditer(line):
                 val = m.group(2)
+                v = val.strip()
+                # UI labels naming the field itself ("Password", "รหัสผ่าน")
+                # and CSS selectors mentioning it are not credential values.
+                if v.lower() in ("password", "passwd", "pwd", "pass", "รหัสผ่าน"):
+                    continue
+                if v.lower() in ("visible", "hidden", "attached", "detached"):
+                    continue  # Playwright state literals, not credentials
+                if v.lower() in ("enter", "tab", "escape", "backspace", "delete",
+                                  "arrowdown", "arrowup", "arrowleft", "arrowright",
+                                  "home", "end", "pageup", "pagedown"):
+                    continue  # Playwright key names, not credentials
+                if v.startswith(("#", ".", "[")) or re.search(r"[\s>+~\[]", v):
+                    continue
+                # Only value-position literals count (assignment, dict value,
+                # call argument) — a quoted string elsewhere on a line that
+                # merely mentions "password" (e.g. in a selector) is not a
+                # credential value.
+                prefix = line[:m.start()].rstrip()
+                if not (prefix.endswith(("=", "(", ",", ":"))
+                        or re.search(r"(?i)(password|passwd|pwd)[\w'\"]*\s*[:=]\s*$", prefix)):
+                    continue
                 if len(val) >= 4 and "os.environ" not in val and "RW_" not in val:
                     _add("password_literal", lineno, "blocking")
                     break

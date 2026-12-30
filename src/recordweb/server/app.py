@@ -33,6 +33,7 @@ from recordweb.loadtest.api_runner import generate_cases, run_api_checks, to_jun
 from recordweb.loadtest.runner import run_loadtest
 from recordweb.analyzer.variables import find_variables
 from recordweb.bundle.reader import read_bundle
+from recordweb.exporter.codegen import generate_codegen_script
 from recordweb.exporter.render import render_export
 
 _STATIC = Path(__file__).parent / "static"
@@ -426,12 +427,31 @@ def _bundle_clicks_summary(bundle_dir, limit: int = 120) -> str:
     return "\n".join(out)
 
 
+def _is_codegen_script(path) -> bool:
+    try:
+        head = Path(path).read_text(encoding="utf-8", errors="replace")[:500]
+    except Exception:
+        return False
+    return "RecordWeb codegen-lite" in head
+
+
 def _write_recorded_export(recordings: Path, run_id: str):
-    """Deterministic Playwright export from the recorded bundle, kept as
-    <run_id>-recorded.py next to the AI-authored script. Best-effort."""
+    """Deterministic script from the recorded bundle, kept as
+    <run_id>-recorded.py next to the AI-authored script. Codegen-lite
+    (locator-scored, from recorded clicks) is primary; the network-based
+    playwright export is the fallback when clicks are too sparse."""
     bundle_dir = recordings / f"{run_id}.record"
     if not bundle_dir.is_dir():
         return None
+    try:
+        code = generate_codegen_script(bundle_dir)
+        if code:
+            out = recordings / "agent-runs" / f"{run_id}-recorded.py"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(code, encoding="utf-8")
+            return out.name
+    except Exception:
+        pass
     try:
         data, _media, _fname = render_export(
             read_bundle(bundle_dir), "playwright", redacted=True)
@@ -1972,8 +1992,15 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         runs_dir = recordings / "agent-runs"
         if not (runs_dir / f"{run_id}.json").is_file():
             raise HTTPException(404, "agent run not found")
-        script = runs_dir / f"{run_id}-ai.py"
-        if not script.is_file():
+        # Preference: proven AI script first; codegen-recorded is the
+        # instant deterministic fallback until it has a verified replay.
+        recorded = runs_dir / f"{run_id}-recorded.py"
+        ai_script = runs_dir / f"{run_id}-ai.py"
+        if ai_script.is_file():
+            script = ai_script
+        elif recorded.is_file():
+            script = recorded
+        else:
             script = runs_dir / f"{run_id}.py"
         if not script.is_file():
             script, _n = _build_run_export(run_id)
@@ -2015,9 +2042,10 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         name = (body.name or "").strip() or run_id
         if not _golden_name_ok(name):
             raise HTTPException(400, "invalid golden name")
+        recorded = runs_dir / f"{run_id}-recorded.py"
         script = runs_dir / f"{run_id}-ai.py"
         if not script.is_file():
-            script = runs_dir / f"{run_id}-recorded.py"
+            script = recorded
         if not script.is_file():
             script = runs_dir / f"{run_id}.py"
         if not script.is_file():

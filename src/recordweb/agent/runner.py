@@ -904,6 +904,49 @@ def transcript_usage(messages) -> dict:
     return totals
 
 
+def _sanitize_script_secrets(code: str) -> str:
+    """Replace password literals in generated scripts with an env lookup.
+
+    The writer is instructed to read credentials from the environment, but
+    the task text may itself contain the literal password and the model can
+    copy it into the code. Such files would be (correctly) blocked by the
+    download secret gate, so rewrite qualifying literals on flagged lines
+    to os.environ.get("RW_MAKER_PASSWORD", "") before writing the file."""
+    try:
+        from recordweb.analyzer.secret_scan import scan_secrets
+        findings = scan_secrets(code)
+    except Exception:
+        return code
+    lines = code.splitlines()
+    changed = False
+
+    def _repl(m):
+        val = m.group(2)
+        if len(val) >= 4 and "RW_" not in val and "os.environ" not in val:
+            # CSS selectors mentioning "password" (e.g. "#passwordInput")
+            # and Playwright state literals are not credential literals.
+            if val.strip().lower() in ("visible", "hidden", "attached", "detached"):
+                return m.group(0)
+            if val.startswith(("#", ".", "[")) or re.search(r"[\s>+~\[]", val):
+                return m.group(0)
+            return 'os.environ.get("RW_MAKER_PASSWORD", "")'
+        return m.group(0)
+
+    for f in findings:
+        if f.get("kind") != "password_literal":
+            continue
+        idx = int(f.get("line") or 0) - 1
+        if 0 <= idx < len(lines):
+            new_line = re.sub(r"""(['"])(.+?)\1""", _repl, lines[idx])
+            if new_line != lines[idx]:
+                lines[idx] = new_line
+                changed = True
+    if not changed:
+        return code
+    out = "\n".join(lines)
+    return out + "\n" if code.endswith("\n") else out
+
+
 def extract_code_block(text) -> str:
     """First fenced python code block in the agent reply, normalized to end
     with a newline. Fallback: unfenced reply that is itself code (starts
