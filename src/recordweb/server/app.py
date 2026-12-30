@@ -574,19 +574,34 @@ def _spawn_ai_script_writer(recordings: Path, run_id: str, bundle_summary: str =
 
 
 def _auto_pipeline_begin(recordings: Path, state: dict, run_id: str, attempt: int = 1) -> bool:
-    """Start automatic script generation for a finished successful run:
-    deterministic recorded export (first attempt) + AI writer fed with the
-    bundle clicks summary. The user still presses run (step 3) manually.
-    Disable with RW_AUTO_PIPELINE=0."""
+    """Fast path first: the deterministic codegen script is written
+    synchronously and the pipeline is immediately ready (unverified).
+    Verification, repairs and the AI writer polish then run in the
+    watcher background (see _pipeline_start_verify) without blocking the
+    user. Disable everything with RW_AUTO_PIPELINE=0, or only the verify
+    cycle with RW_CODEGEN_VERIFY=0."""
     if (os.environ.get("RW_AUTO_PIPELINE") or "1").strip().lower() in ("0", "false", "no"):
         return False
     bundle_dir = recordings / f"{run_id}.record"
     if not bundle_dir.is_dir():
         return False
-    if not (recordings / "agent-runs" / f"{run_id}.json").is_file():
+    runs_dir = recordings / "agent-runs"
+    if not (runs_dir / f"{run_id}.json").is_file():
         return False
     recorded = (_write_recorded_export(recordings, run_id) if attempt == 1
                 else (state.get("pipeline") or {}).get("recorded"))
+    ai_existing = runs_dir / f"{run_id}-ai.py"
+    if recorded:
+        state["pipeline"] = {"status": "ready", "run_id": run_id,
+                             "attempts": attempt, "recorded": recorded,
+                             "ai_script": ai_existing.name if ai_existing.is_file() else None,
+                             "verified": _codegen_verified(recordings, run_id),
+                             "repair_attempts": 0, "background": "queued",
+                             "started_at": datetime.now(timezone.utc).isoformat(),
+                             "error": ""}
+        state["pipeline_proc"] = None
+        return True
+    # No recorded script could be built: legacy writer-first path.
     summary = _bundle_clicks_summary(bundle_dir)
     try:
         proc, script_run_id, script_out, url = _spawn_ai_script_writer(
@@ -595,13 +610,15 @@ def _auto_pipeline_begin(recordings: Path, state: dict, run_id: str, attempt: in
         state["pipeline"] = {"status": "failed", "run_id": run_id,
                              "attempts": attempt, "recorded": recorded,
                              "ai_script": None, "verified": False,
-                             "repair_attempts": 0,
+                             "repair_attempts": 0, "background": "done",
                              "error": "เริ่มตัวเขียนสคริปต์ไม่สำเร็จ"}
         return False
     state["pipeline"] = {"status": "generating", "run_id": run_id,
                          "attempts": attempt, "recorded": recorded,
                          "ai_script": None, "verified": False,
-                         "repair_attempts": 0, "error": ""}
+                         "repair_attempts": 0, "background": "writer",
+                         "started_at": datetime.now(timezone.utc).isoformat(),
+                         "error": ""}
     state["pipeline_proc"] = proc
     state["agent_proc"] = proc
     state["agent_id"] = script_run_id
@@ -1297,7 +1314,7 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         verify_off = (os.environ.get("RW_CODEGEN_VERIFY") or "1").strip().lower() \
             in ("0", "false", "no")
         if verify_off or not recorded.is_file():
-            state["pipeline"] = {**pipe, "status": "ready",
+            state["pipeline"] = {**pipe, "status": "ready", "background": "done",
                                  "ai_script": ai_script.name if ai_script.is_file() else None,
                                  "error": ""}
             state["pipeline_proc"] = None
@@ -1305,7 +1322,8 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         # The writer/repair Chromium may still be shutting down and hold
         # the profile lock; sweep parent-dead profile Chromes first.
         _reap_stale_profile_chromes(recordings)
-        state["pipeline"] = {**pipe, "status": "verifying", "error": ""}
+        state["pipeline"] = {**pipe, "status": "ready", "background": "verifying",
+                             "error": ""}
         state["pipeline_proc"] = None
 
         def _done(rc, _dur):
@@ -1319,7 +1337,9 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
                                    ensure_ascii=False, indent=2), encoding="utf-8")
                 except Exception:
                     pass
-                state["pipeline"] = {**cur, "status": "ready", "verified": True,
+                state["pipeline"] = {**cur, "status": "ready", "background": "done",
+                                     "verified": True,
+                                     "verified_at": datetime.now(timezone.utc).isoformat(),
                                      "ai_script": ai_script.name if ai_script.is_file() else None,
                                      "error": ""}
                 return
@@ -1343,9 +1363,16 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
             used = int(cur.get("repair_attempts") or 0)
             if used < 2:
                 _pipeline_start_repair(target, used + 1)
-            else:
+            elif not ai_script.is_file():
+                # No verified codegen and no AI script: fall back to the
+                # AI writer as a last resort (background, status stays ready).
                 state["pipeline"] = {**cur, "status": "ready", "verified": False,
-                                     "ai_script": ai_script.name if ai_script.is_file() else None,
+                                     "error": f"codegen verify failed exit {rc} after {used} repair(s)"}
+                _pipeline_spawn_writer(target)
+            else:
+                state["pipeline"] = {**cur, "status": "ready", "background": "done",
+                                     "verified": False,
+                                     "ai_script": ai_script.name,
                                      "error": f"codegen verify failed exit {rc} after {used} repair(s)"}
 
         _start_script_replay(recorded, runs_dir / f"{target}-recorded-verify.log",
@@ -1373,7 +1400,7 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
                             resume=True, reasoning_effort=effort,
                             keep_browser_open=False)
         cur = state.get("pipeline") or {}
-        state["pipeline"] = {**cur, "status": "repairing",
+        state["pipeline"] = {**cur, "status": "ready", "background": "repairing",
                              "repair_attempts": attempt, "run_id": target,
                              "error": ""}
         state["pipeline_proc"] = proc
@@ -1384,6 +1411,30 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         state["agent_out"] = str(runs_dir / f"{run_id}.json")
         state["agent_log"] = str(runs_dir / f"{run_id}.log")
 
+    def _pipeline_spawn_writer(target: str) -> None:
+        runs_dir = recordings / "agent-runs"
+        try:
+            proc, script_run_id, script_out, url = _spawn_ai_script_writer(
+                recordings, target,
+                _bundle_clicks_summary(recordings / f"{target}.record"))
+        except Exception:
+            cur = state.get("pipeline") or {}
+            state["pipeline"] = {**cur, "status": "ready", "background": "done",
+                                 "verified": False,
+                                 "error": "codegen verify failed; AI writer spawn failed"}
+            state["pipeline_proc"] = None
+            return
+        cur = state.get("pipeline") or {}
+        state["pipeline"] = {**cur, "status": "ready", "background": "writer",
+                             "error": ""}
+        state["pipeline_proc"] = proc
+        state["agent_proc"] = proc
+        state["agent_id"] = script_run_id
+        state["agent_url"] = url
+        state["agent_task"] = "สร้างสคริปต์อัตโนมัติจากรอบ " + target
+        state["agent_out"] = str(runs_dir / f"{script_run_id}.json")
+        state["agent_log"] = str(runs_dir / f"{script_run_id}.log")
+
     def _pipeline_tick() -> None:
         """Auto-pipeline watcher step: when a normal agent run finishes
         successfully and its recording bundle exists, generate the rerun
@@ -1391,6 +1442,38 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         presses run (step 3) manually; a writer that produces no file is
         retried once, then marked failed (manual step-2 button can retry)."""
         pipe = state.get("pipeline") or {}
+        if pipe.get("status") == "ready":
+            # Fast path: codegen script is already usable; verification,
+            # repairs and writer polish continue in the background.
+            bg = pipe.get("background")
+            if bg == "queued":
+                if _busy_for_background():
+                    return
+                if pipe.get("run_id"):
+                    _pipeline_start_verify(pipe.get("run_id"), pipe)
+            elif bg == "repairing":
+                proc = state.get("pipeline_proc")
+                if proc is not None:
+                    try:
+                        if proc.poll() is None:
+                            return
+                    except Exception:
+                        pass
+                if pipe.get("run_id"):
+                    _pipeline_start_verify(pipe.get("run_id"), pipe)
+            elif bg == "writer":
+                proc = state.get("pipeline_proc")
+                if proc is not None:
+                    try:
+                        if proc.poll() is None:
+                            return
+                    except Exception:
+                        pass
+                _ai = recordings / "agent-runs" / f"{pipe.get('run_id')}-ai.py"
+                state["pipeline"] = {**pipe, "background": "done",
+                                     "ai_script": _ai.name if _ai.is_file() else pipe.get("ai_script")}
+                state["pipeline_proc"] = None
+            return
         if pipe.get("status") == "generating":
             proc = state.get("pipeline_proc")
             if proc is not None:

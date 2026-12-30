@@ -211,12 +211,14 @@ def test_pipeline_steps_ui_present(tmp_path):
     client = TestClient(create_app(tmp_path))
     html = client.get("/").text
     assert 'id="pipeline-steps"' in html
+    assert 'id="pipeline-detail"' in html
     for stage in ("record", "generate", "verify", "repair", "ready"):
         assert f'data-stage="{stage}"' in html
     js = client.get("/static/app.js").text
     assert "pipeline-steps" in js
     assert "กำลังยืนยันสคริปต์อัตโนมัติ" in js
     assert "กำลังซ่อมสคริปต์อัตโนมัติ" in js
+    assert "renderPipeDetail" in js
 
 
 def test_resolve_opencode_go_from_auth_file(tmp_path):

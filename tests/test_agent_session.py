@@ -2182,7 +2182,7 @@ def test_bundle_clicks_summary_redacts_values_and_caps(tmp_path):
     assert server_app._bundle_clicks_summary(tmp_path / "missing.record") == ""
 
 
-def test_auto_pipeline_begin_spawns_writer_with_bundle_summary(tmp_path, monkeypatch):
+def test_auto_pipeline_begin_writes_codegen_without_spawning_writer(tmp_path, monkeypatch):
     recordings = tmp_path / "recordings"
     (recordings / "agent-runs").mkdir(parents=True)
     (recordings / "agent-profile").mkdir()
@@ -2190,34 +2190,35 @@ def test_auto_pipeline_begin_spawns_writer_with_bundle_summary(tmp_path, monkeyp
         {"successful": True, "url": "https://shop.test/start"}), encoding="utf-8")
     bundle = recordings / "run-src1.record"
     bundle.mkdir()
-    (bundle / "clicks.jsonl").write_text(json.dumps(
-        {"seq": 1, "type": "click", "selector": "text=Go08123",
-         "t_offset_ms": 0, "viewport": {}}) + "\n", encoding="utf-8")
-    monkeypatch.setattr(server_app, "read_bundle", lambda p: {"fake": True})
-    monkeypatch.setattr(
-        server_app, "render_export",
-        lambda b, fmt, **kw: (b"recorded-code", "text/x-python", "x.py"))
+    (bundle / "clicks.jsonl").write_text("\n".join(json.dumps(e) for e in [
+        {"seq": 1, "type": "nav", "url": "https://shop.test/start",
+         "t_offset_ms": 0, "viewport": {}},
+        {"seq": 2, "type": "click", "selector": {"tag": "button", "text": "Go",
+                "css": "#go", "role": "button", "ariaLabel": "Go"},
+         "t_offset_ms": 10, "viewport": {}},
+        {"seq": 3, "type": "click", "selector": {"tag": "a", "text": "Next",
+                "css": "#next", "role": "link", "ariaLabel": "Next"},
+         "t_offset_ms": 20, "viewport": {}},
+    ]) + "\n", encoding="utf-8")
     seen = {}
 
-    def fake_spawn(recordings_dir, run_id, url, task, max_steps, headed,
-                   model=None, resume=False, reasoning_effort=None,
-                   keep_browser_open=False, script_out=None):
-        seen.update(run_id=run_id, task=task, max_steps=max_steps, resume=resume,
-                    script_out=script_out, reasoning_effort=reasoning_effort)
+    def fake_spawn(*a, **k):
+        seen["called"] = True
         return FakeProc()
 
     monkeypatch.setattr(server_app, "_spawn_agent", fake_spawn)
     state = {}
     assert server_app._auto_pipeline_begin(recordings, state, "run-src1") is True
-    assert seen["resume"] is True and seen["max_steps"] == 6
-    assert str(seen["script_out"]).endswith("run-src1-ai.py")
-    assert "หลักฐานจาก bundle" in seen["task"]
-    assert "Go08123" not in seen["task"]
-    assert (recordings / "agent-runs" / "run-src1-recorded.py").read_text(
-        encoding="utf-8") == "recorded-code"
-    assert state["pipeline"]["status"] == "generating"
+    # codegen is written synchronously and the pipeline is usable right away;
+    # the AI writer is NOT spawned upfront anymore
+    assert not seen.get("called")
+    recorded = recordings / "agent-runs" / "run-src1-recorded.py"
+    assert recorded.is_file()
+    assert "RecordWeb codegen-lite" in recorded.read_text(encoding="utf-8")[:500]
+    assert state["pipeline"]["status"] == "ready"
+    assert state["pipeline"]["background"] == "queued"
     assert state["pipeline"]["recorded"] == "run-src1-recorded.py"
-    assert state["agent_proc"] is not None
+    assert state.get("agent_proc") is None
 
 
 def test_auto_pipeline_begin_skips_when_disabled(tmp_path, monkeypatch):

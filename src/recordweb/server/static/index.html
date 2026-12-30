@@ -120,16 +120,17 @@
       </details>
       <p class="hint" id="pipeline-status" hidden></p>
       <div id="pipeline-steps" class="pipeline-steps" hidden>
-        <div class="pipe-node" data-stage="record"><span class="pipe-dot"></span><span class="pipe-label">บันทึกขณะรัน</span></div>
+        <button type="button" class="pipe-node" data-stage="record" title="ดูรายละเอียดขั้นบันทึกขณะรัน"><span class="pipe-dot"></span><span class="pipe-label">บันทึกขณะรัน</span></button>
         <div class="pipe-link"></div>
-        <div class="pipe-node" data-stage="generate"><span class="pipe-dot"></span><span class="pipe-label">สร้างสคริปต์</span></div>
+        <button type="button" class="pipe-node" data-stage="generate" title="ดูรายละเอียดขั้นสร้างสคริปต์"><span class="pipe-dot"></span><span class="pipe-label">สร้างสคริปต์</span></button>
         <div class="pipe-link"></div>
-        <div class="pipe-node" data-stage="verify"><span class="pipe-dot"></span><span class="pipe-label">ยืนยันสคริปต์</span></div>
+        <button type="button" class="pipe-node" data-stage="verify" title="ดูรายละเอียดขั้นยืนยันสคริปต์"><span class="pipe-dot"></span><span class="pipe-label">ยืนยันสคริปต์</span></button>
         <div class="pipe-link"></div>
-        <div class="pipe-node" data-stage="repair"><span class="pipe-dot"></span><span class="pipe-label">ซ่อมอัตโนมัติ</span></div>
+        <button type="button" class="pipe-node" data-stage="repair" title="ดูรายละเอียดขั้นซ่อมอัตโนมัติ"><span class="pipe-dot"></span><span class="pipe-label">ซ่อมอัตโนมัติ</span></button>
         <div class="pipe-link"></div>
-        <div class="pipe-node" data-stage="ready"><span class="pipe-dot"></span><span class="pipe-label">พร้อมรัน</span></div>
+        <button type="button" class="pipe-node" data-stage="ready" title="ดูรายละเอียดขั้นพร้อมรัน"><span class="pipe-dot"></span><span class="pipe-label">พร้อมรัน</span></button>
       </div>
+      <div id="pipeline-detail" class="hint pipe-detail" hidden></div>
       <p class="hint" id="agent-model-hint">โมเดล: — · เปลี่ยนได้ในแท็บ “ตั้งค่า”</p>
       <p id="agent-session-info" class="session-info">💾 ยังไม่มีเซสชันที่บันทึกไว้ — งานแรกจะเริ่มเซสชันใหม่</p>
       <div id="agent-viewing-run" class="session-info pending" hidden>

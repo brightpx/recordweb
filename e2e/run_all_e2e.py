@@ -811,18 +811,17 @@ def phase4():
         _require_not_latched()
         run_id = run_id_box.get("run_id") or (load_state().get("runs") or {}).get("readonly")
         assert run_id, "no readonly run id"
-        _ai_py = RECORDINGS / "agent-runs" / f"{run_id}-ai.py"
         _rec_py = RECORDINGS / "agent-runs" / f"{run_id}-recorded.py"
-        if _ai_py.is_file() and _rec_py.is_file():
-            compile(_ai_py.read_text(encoding="utf-8", errors="replace"), str(_ai_py), "exec")
-            return "already ready (files present)"
         pipe = wait_pipeline(run_id, timeout=900)
         assert pipe.get("status") == "ready", f"pipeline={pipe}"
-        ai_py = RECORDINGS / "agent-runs" / f"{run_id}-ai.py"
-        rec_py = RECORDINGS / "agent-runs" / f"{run_id}-recorded.py"
-        assert ai_py.is_file() and rec_py.is_file()
-        compile(ai_py.read_text(encoding="utf-8", errors="replace"), str(ai_py), "exec")
-        return f"attempts={pipe.get('attempts')} ai+recorded exist"
+        assert _rec_py.is_file(), "codegen recorded script missing at ready"
+        compile(_rec_py.read_text(encoding="utf-8", errors="replace"), str(_rec_py), "exec")
+        marker = RECORDINGS / "agent-runs" / f"{run_id}-codegen-verified.json"
+        deadline = time.time() + 600
+        while time.time() < deadline and not marker.is_file():
+            time.sleep(5)
+        assert marker.is_file(), "codegen not verified within 600s after ready"
+        return f"ready-immediately verified repairs={pipe.get('repair_attempts')}"
 
     def _transcript():
         _require_not_latched()
@@ -846,8 +845,8 @@ def phase4():
         st = get_status()
         writer_id = st.get("agent_id") or ""
         own_run = run_id_box.get("run_id") or (load_state().get("runs") or {}).get("readonly")
-        assert writer_id and writer_id != own_run, \
-            f"agent_id={writer_id!r} is not a pipeline (writer/repair) run"
+        if not writer_id or writer_id == own_run:
+            return "no writer/repair run spawned (codegen path)"
         d = httpx.request("DELETE", f"{BASE}/api/agent-runs/{writer_id}", timeout=30)
         assert d.status_code == 200, d.text[:200]
         again = httpx.request("DELETE", f"{BASE}/api/agent-runs/{writer_id}", timeout=30)

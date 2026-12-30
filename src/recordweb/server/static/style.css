@@ -103,6 +103,10 @@ textarea.input{font-family:inherit;resize:vertical}
 .schedule-form{margin-top:.5rem}
 .pipeline-steps{display:flex;align-items:flex-start;gap:.2rem;margin:.2rem 0 .5rem;max-width:34rem}
 .pipe-node{display:flex;flex-direction:column;align-items:center;gap:.15rem;min-width:4.2rem;text-align:center}
+button.pipe-node{background:none;border:none;font:inherit;color:inherit;cursor:pointer;padding:0}
+button.pipe-node:hover .pipe-dot{border-color:var(--accent2)}
+.pipe-node.selected .pipe-dot{outline:2px solid var(--accent2);outline-offset:2px}
+.pipe-detail{white-space:pre-wrap;margin-bottom:.5rem}
 .pipe-dot{width:26px;height:26px;border-radius:50%;background:#2b3446;border:2px solid #46536c;display:flex;align-items:center;justify-content:center;color:#fff;font-size:.8rem;line-height:1}
 .pipe-node.done .pipe-dot{background:#1f7a3d;border-color:#2ea84f}
 .pipe-node.done .pipe-dot::before{content:"✓"}

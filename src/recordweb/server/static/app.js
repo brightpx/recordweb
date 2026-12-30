@@ -8,6 +8,34 @@ let scanWasRunning = false; // for scan-finished transition (reload bundle list)
 let agentWasRunning = false, lastAgentLog = "", lastAgentResultSig = "", lastReplayLog = "";
 let agentSessionInfo = { exists: false }; // saved AI session metadata from status
 let viewingRunId = null; // agent run opened in the panel (null = live/latest)
+let lastPipeline = null;
+let selectedPipeStage = null;
+function renderPipeDetail() {
+  const el = $("#pipeline-detail");
+  if (!el) return;
+  const p = lastPipeline;
+  if (!p || !selectedPipeStage) { el.hidden = true; el.textContent = ""; return; }
+  const bg = p.background || "";
+  const lines = {
+    record: ["บันทึกขณะรัน", `ไฟล์บันทึก: ${p.recorded || "—"}`, `รอบ: ${p.run_id || "—"}`, `เริ่มไปป์ไลน์: ${p.started_at || "—"}`],
+    generate: ["สร้างสคริปต์", `codegen (พร้อมใช้ทันที): ${p.recorded || "—"}`, `AI เขียนสคริปต์: ${p.ai_script || "ยังไม่ได้สร้าง"}`, `รอบสร้าง: ${p.attempts || 0}`],
+    verify: ["ยืนยันสคริปต์", p.verified ? `ยืนยันแล้ว ✓ ${p.verified_at || ""}` : bg === "verifying" ? "กำลังรันยืนยันบนเว็บจริง…" : bg === "repairing" ? "ยืนยันไม่ผ่าน กำลังซ่อม…" : bg === "queued" ? "รอยืนยันเบื้องหลัง…" : (p.error || "ยังไม่ยืนยัน")],
+    repair: ["ซ่อมอัตโนมัติ", `ซ่อมไปแล้ว: ${p.repair_attempts || 0} รอบ`, bg === "repairing" ? "กำลังให้ AI แก้สคริปต์…" : p.verified ? ((p.repair_attempts || 0) > 0 ? "ซ่อมจนผ่าน ✓" : "ไม่ต้องซ่อม (ผ่านรอบแรก)") : (p.repair_attempts || 0) > 0 ? "ซ่อมครบแล้วยังไม่ผ่าน" : "ยังไม่ต้องซ่อม"],
+    ready: ["พร้อมรัน", `ตัวหลักที่จะใช้: ${p.verified && p.recorded ? p.recorded : (p.ai_script || p.recorded || "—")}`, p.verified ? "ยืนยันแล้ว ✓ กดปุ่มขั้น 3 ได้เลย" : "กดปุ่มขั้น 3 เพื่อลองรัน หรือรอรอบยืนยันเบื้องหลังจนเสร็จ"],
+  };
+  el.textContent = (lines[selectedPipeStage] || []).join("\n");
+  el.hidden = false;
+}
+document.addEventListener("click", (e) => {
+  const node = e.target.closest ? e.target.closest(".pipe-node") : null;
+  if (!node) return;
+  const stage = node.dataset.stage;
+  selectedPipeStage = selectedPipeStage === stage ? null : stage;
+  document.querySelectorAll("#pipeline-steps .pipe-node").forEach((n) => {
+    n.classList.toggle("selected", n.dataset.stage === selectedPipeStage);
+  });
+  renderPipeDetail();
+});
 let latestAgentRunId = null; // most recently started run (from status poll)
 let agentRunningLive = false; // agent run in progress right now (from poll)
 let recordingLiveId = null; // bundle being recorded right now (from poll)
@@ -1461,6 +1489,7 @@ async function pollStatus() {
       const pipeEl = $("#pipeline-status");
       const pipe = s.pipeline;
       const pipeActive = !!(pipe && pipe.status && pipe.status !== "idle");
+      if (pipeActive) lastPipeline = pipe;
       if (pipeEl) {
         if (pipe && pipe.status && pipe.status !== "idle") {
           pipeEl.hidden = false;
@@ -1471,7 +1500,7 @@ async function pollStatus() {
             : pipe.status === "repairing"
               ? `🤖 กำลังซ่อมสคริปต์อัตโนมัติ (รอบที่ ${pipe.repair_attempts || 1})…`
             : pipe.status === "ready"
-              ? `🤖 สคริปต์พร้อมรันแล้ว (ขั้น 3)${pipe.ai_script ? ": " + pipe.ai_script : ""}${pipe.recorded ? " + ไฟล์บันทึก " + pipe.recorded : ""}${pipe.verified ? " (ยืนยันแล้ว ✓)" : ""}`
+              ? `🤖 สคริปต์พร้อมรันแล้ว (ขั้น 3)${pipe.ai_script ? ": " + pipe.ai_script : ""}${pipe.recorded ? " + ไฟล์บันทึก " + pipe.recorded : ""}${pipe.verified ? " (ยืนยันแล้ว ✓)" : ""}${pipe.background === "verifying" ? " · กำลังยืนยันเบื้องหลัง…" : pipe.background === "repairing" ? " · กำลังซ่อมเบื้องหลัง…" : pipe.background === "writer" ? " · กำลังขัดเกลาด้วย AI เบื้องหลัง…" : pipe.background === "queued" ? " · รอยืนยันเบื้องหลัง…" : ""}`
               : `🤖 สร้างสคริปต์อัตโนมัติไม่สำเร็จ${pipe.error ? ": " + String(pipe.error).slice(0, 100) : ""} — กดปุ่มขั้น 2 เพื่อลองใหม่`;
         } else {
           pipeEl.hidden = true;
@@ -1482,27 +1511,30 @@ async function pollStatus() {
       if (stepsEl) {
         stepsEl.hidden = !pipeActive;
         if (pipeActive) {
+          const bgState = pipe.background || "";
           const stageState = (stage) => {
             const st = pipe.status;
             if (stage === "record") return "done";
             if (stage === "generate") {
+              if (pipe.recorded) return "done";
               if (st === "generating") return "active";
               return st === "failed" ? "failed" : "done";
             }
             if (stage === "verify") {
-              if (st === "verifying") return "active";
-              if (st === "repairing") return "failed";
-              if (st === "ready") return pipe.verified ? "done"
-                : ((pipe.repair_attempts || 0) > 0 ? "failed" : "skip");
-              return "";
+              if (bgState === "verifying") return "active";
+              if (bgState === "repairing") return "failed";
+              if (pipe.verified) return "done";
+              if (bgState === "queued") return "";
+              if (bgState === "done" && (pipe.repair_attempts || 0) > 0) return "failed";
+              return "skip";
             }
             if (stage === "repair") {
-              if (st === "repairing") return "active";
-              if (st === "ready") return (pipe.repair_attempts || 0) > 0
-                ? (pipe.verified ? "done" : "failed") : "skip";
+              if (bgState === "repairing") return "active";
+              if (pipe.verified) return (pipe.repair_attempts || 0) > 0 ? "done" : "skip";
+              if (bgState === "done" && (pipe.repair_attempts || 0) > 0) return "failed";
               return "";
             }
-            if (stage === "ready") return st === "ready" ? "done" : "";
+            if (stage === "ready") return st === "ready" ? "done" : (st === "failed" ? "failed" : "");
             return "";
           };
           const nodeStates = {};
@@ -1519,7 +1551,9 @@ async function pollStatus() {
           });
         }
       }
-      const pipeBusy = !!(pipe && ["generating", "verifying", "repairing"].includes(pipe.status));
+      if (pipeActive) renderPipeDetail();
+      const pipeBusy = !!(pipe && (pipe.status === "generating"
+        || ["writer", "verifying", "repairing"].includes(pipe.background || "")));
       for (const [id, tip, extra] of [
         ["wf-export", "ไปป์ไลน์/เอเจนต์กำลังทำงาน — สคริปต์กำลังถูกสร้างหรือยืนยันอยู่",
          !!(s.agent_running && !s.agent_waiting_close)],
