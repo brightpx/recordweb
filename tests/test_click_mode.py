@@ -131,6 +131,22 @@ def test_mitm_click_beacon_writes_clicks(tmp_path):
     assert len(rows) == 1 and '"#login"' in rows[0]
 
 
+def test_collector_records_best_locator_at_action_time(base_url, tmp_path):
+    pytest.importorskip("playwright")
+    root = tmp_path / "best.record"
+    with RecorderSession(root, base_url, headed=False,
+                         profile_dir=tmp_path / "prof", click_mode=True) as rec:
+        rec.page.click("#login"); rec.page.wait_for_timeout(400)
+    clicks = read_bundle(root).jsonl("clicks.jsonl")
+    login_clicks = [c for c in clicks if c.get("type") == "click"
+                    and (c.get("selector") or {}).get("id") == "login"]
+    assert login_clicks, "login click not captured"
+    best = login_clicks[0]["selector"].get("best") or {}
+    # fixture button: role+name (score 100) beats text (180) and css id (500)
+    assert best.get("spec") == ["role", "button", "Login"], best
+    assert best.get("count") == 1
+
+
 def test_collector_source_uses_queue_and_blur_flush():
     from pathlib import Path
 

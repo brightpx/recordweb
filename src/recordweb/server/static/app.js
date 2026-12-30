@@ -1465,8 +1465,12 @@ async function pollStatus() {
           pipeEl.hidden = false;
           pipeEl.textContent = pipe.status === "generating"
             ? `🤖 กำลังสร้างสคริปต์อัตโนมัติจากรอบ ${pipe.run_id || ""} (ครั้งที่ ${pipe.attempts || 1})…`
+            : pipe.status === "verifying"
+              ? `🤖 กำลังยืนยันสคริปต์อัตโนมัติจากรอบ ${pipe.run_id || ""}…`
+            : pipe.status === "repairing"
+              ? `🤖 กำลังซ่อมสคริปต์อัตโนมัติ (รอบที่ ${pipe.repair_attempts || 1})…`
             : pipe.status === "ready"
-              ? `🤖 สคริปต์พร้อมรันแล้ว (ขั้น 3)${pipe.ai_script ? ": " + pipe.ai_script : ""}${pipe.recorded ? " + ไฟล์บันทึก " + pipe.recorded : ""}`
+              ? `🤖 สคริปต์พร้อมรันแล้ว (ขั้น 3)${pipe.ai_script ? ": " + pipe.ai_script : ""}${pipe.recorded ? " + ไฟล์บันทึก " + pipe.recorded : ""}${pipe.verified ? " (ยืนยันแล้ว ✓)" : ""}`
               : `🤖 สร้างสคริปต์อัตโนมัติไม่สำเร็จ${pipe.error ? ": " + String(pipe.error).slice(0, 100) : ""} — กดปุ่มขั้น 2 เพื่อลองใหม่`;
         } else {
           pipeEl.hidden = true;

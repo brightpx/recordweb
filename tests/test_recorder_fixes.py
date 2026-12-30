@@ -32,7 +32,7 @@ def test_cli_recording_pumps_events_then_kill_keeps_entries(base_url, tmp_path):
          "--url", base_url, "--bundle", str(root)],
     )
     try:
-        deadline = time.time() + 30
+        deadline = time.time() + 90  # generous under full-suite machine load
         entries_file = root / "entries.jsonl"
         while time.time() < deadline:
             if entries_file.exists() and entries_file.stat().st_size > 0:

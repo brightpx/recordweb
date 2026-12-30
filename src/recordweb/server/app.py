@@ -435,6 +435,27 @@ def _is_codegen_script(path) -> bool:
     return "RecordWeb codegen-lite" in head
 
 
+def _codegen_verified(recordings: Path, run_id: str) -> bool:
+    try:
+        data = json.loads((recordings / "agent-runs"
+                           / f"{run_id}-codegen-verified.json").read_text(
+                               encoding="utf-8"))
+    except Exception:
+        return False
+    return isinstance(data, dict) and data.get("exit_code") == 0
+
+
+def _codegen_repair_task(run_id: str, script_path: str, log_tail: str) -> str:
+    tail = re.sub(r"\d{4,}", "<digits>", log_tail or "")[-1500:]
+    return (
+        f"สคริปต์ {script_path} (รันยืนยันรอบ {run_id}) รันไม่ผ่าน ให้แก้ไฟล์นั้นโดยตรงจนรันจบ exit 0 "
+        "โดยรันไฟล์ซ้ำเพื่อตรวจซ้ำ ห้ามแตะไฟล์อื่นและห้ามสร้าง/ลบข้อมูลรายการเดิมในระบบ "
+        "ถ้าต้องใส่รหัสผ่านให้อ่านจาก os.environ.get(\"RW_MAKER_PASSWORD\") เท่านั้น "
+        "ห้ามเขียนรหัสผ่านจริงลงไฟล์\n"
+        f"--- replay log ท้ายไฟล์ (mask ตัวเลขแล้ว) ---\n{tail}"
+    )
+
+
 def _write_recorded_export(recordings: Path, run_id: str):
     """Deterministic script from the recorded bundle, kept as
     <run_id>-recorded.py next to the AI-authored script. Codegen-lite
@@ -573,12 +594,14 @@ def _auto_pipeline_begin(recordings: Path, state: dict, run_id: str, attempt: in
     except Exception:
         state["pipeline"] = {"status": "failed", "run_id": run_id,
                              "attempts": attempt, "recorded": recorded,
-                             "ai_script": None,
+                             "ai_script": None, "verified": False,
+                             "repair_attempts": 0,
                              "error": "เริ่มตัวเขียนสคริปต์ไม่สำเร็จ"}
         return False
     state["pipeline"] = {"status": "generating", "run_id": run_id,
                          "attempts": attempt, "recorded": recorded,
-                         "ai_script": None, "error": ""}
+                         "ai_script": None, "verified": False,
+                         "repair_attempts": 0, "error": ""}
     state["pipeline_proc"] = proc
     state["agent_proc"] = proc
     state["agent_id"] = script_run_id
@@ -1267,6 +1290,100 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         attempt = int(pipe.get("attempts") or 0) + 1 if pipe.get("run_id") == target else 1
         return _auto_pipeline_begin(recordings, state, target, attempt=attempt)
 
+    def _pipeline_start_verify(target: str, pipe: dict) -> None:
+        runs_dir = recordings / "agent-runs"
+        recorded = runs_dir / f"{target}-recorded.py"
+        ai_script = runs_dir / f"{target}-ai.py"
+        verify_off = (os.environ.get("RW_CODEGEN_VERIFY") or "1").strip().lower() \
+            in ("0", "false", "no")
+        if verify_off or not recorded.is_file():
+            state["pipeline"] = {**pipe, "status": "ready",
+                                 "ai_script": ai_script.name if ai_script.is_file() else None,
+                                 "error": ""}
+            state["pipeline_proc"] = None
+            return
+        # The writer/repair Chromium may still be shutting down and hold
+        # the profile lock; sweep parent-dead profile Chromes first.
+        _reap_stale_profile_chromes(recordings)
+        state["pipeline"] = {**pipe, "status": "verifying", "error": ""}
+        state["pipeline_proc"] = None
+
+        def _done(rc, _dur):
+            cur = state.get("pipeline") or {}
+            if rc == 0:
+                try:
+                    (runs_dir / f"{target}-codegen-verified.json").write_text(
+                        json.dumps({"run_id": target, "exit_code": 0,
+                                    "verified_at": datetime.now(timezone.utc).isoformat(),
+                                    "repair_attempts": int(cur.get("repair_attempts") or 0)},
+                                   ensure_ascii=False, indent=2), encoding="utf-8")
+                except Exception:
+                    pass
+                state["pipeline"] = {**cur, "status": "ready", "verified": True,
+                                     "ai_script": ai_script.name if ai_script.is_file() else None,
+                                     "error": ""}
+                return
+            # A launch failure from a lingering profile lock is retryable
+            # infrastructure noise, not a script defect: sweep + re-verify
+            # instead of burning a repair attempt on it.
+            try:
+                _log = (runs_dir / f"{target}-recorded-verify.log").read_text(
+                    encoding="utf-8", errors="replace")
+            except Exception:
+                _log = ""
+            _locky = ("exitCode=21" in _log or "in use by another" in _log
+                      or "another Chrome using" in _log)
+            if _locky and int(cur.get("launch_retries") or 0) < 2:
+                _reap_stale_profile_chromes(recordings)
+                _retry_cur = {**cur,
+                              "launch_retries": int(cur.get("launch_retries") or 0) + 1}
+                state["pipeline"] = _retry_cur
+                _pipeline_start_verify(target, _retry_cur)
+                return
+            used = int(cur.get("repair_attempts") or 0)
+            if used < 2:
+                _pipeline_start_repair(target, used + 1)
+            else:
+                state["pipeline"] = {**cur, "status": "ready", "verified": False,
+                                     "ai_script": ai_script.name if ai_script.is_file() else None,
+                                     "error": f"codegen verify failed exit {rc} after {used} repair(s)"}
+
+        _start_script_replay(recorded, runs_dir / f"{target}-recorded-verify.log",
+                             f"codegen-verify:{target}", 1, runs_dir, on_done=_done)
+
+    def _pipeline_start_repair(target: str, attempt: int) -> None:
+        _reap_stale_profile_chromes(recordings)
+        runs_dir = recordings / "agent-runs"
+        recorded = runs_dir / f"{target}-recorded.py"
+        log_path = runs_dir / f"{target}-recorded-verify.log"
+        tail = ""
+        try:
+            tail = "\n".join(log_path.read_text(
+                encoding="utf-8", errors="replace").splitlines()[-30:])
+        except Exception:
+            pass
+        task = _codegen_repair_task(target, str(recorded), tail)
+        run_id = ("run-" + datetime.now().strftime("%Y%m%d-%H%M%S")
+                  + "-" + uuid.uuid4().hex[:6] + "-repair")
+        provider = _current_provider()
+        saved = str(_load_settings(recordings).get("opencode_go_model") or "").strip()
+        model = saved if (provider in ("opencode-go", "opencode") and saved) else None
+        effort = "low" if provider in ("opencode-go", "opencode", "openai") else None
+        proc = _spawn_agent(recordings, run_id, "", task, 60, False, model,
+                            resume=True, reasoning_effort=effort,
+                            keep_browser_open=False)
+        cur = state.get("pipeline") or {}
+        state["pipeline"] = {**cur, "status": "repairing",
+                             "repair_attempts": attempt, "run_id": target,
+                             "error": ""}
+        state["pipeline_proc"] = proc
+        state["agent_proc"] = proc
+        state["agent_id"] = run_id
+        state["agent_url"] = ""
+        state["agent_task"] = "ซ่อมสคริปต์อัตโนมัติ " + target
+        state["agent_out"] = str(runs_dir / f"{run_id}.json")
+        state["agent_log"] = str(runs_dir / f"{run_id}.log")
+
     def _pipeline_tick() -> None:
         """Auto-pipeline watcher step: when a normal agent run finishes
         successfully and its recording bundle exists, generate the rerun
@@ -1284,10 +1401,9 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
                     pass
             target = pipe.get("run_id")
             script = recordings / "agent-runs" / f"{target}-ai.py"
-            if target and script.is_file():
-                state["pipeline"] = {**pipe, "status": "ready",
-                                     "ai_script": script.name, "error": ""}
-                state["pipeline_proc"] = None
+            if target and (script.is_file()
+                           or int(pipe.get("attempts") or 0) >= 2):
+                _pipeline_start_verify(target, pipe)
                 return
             if target and int(pipe.get("attempts") or 0) < 2:
                 _pipeline_spawn_for(target)
@@ -1295,6 +1411,20 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
             state["pipeline"] = {**pipe, "status": "failed",
                                  "error": "AI ไม่ได้สร้างไฟล์สคริปต์ — กดปุ่มขั้น 2 เพื่อลองใหม่"}
             state["pipeline_proc"] = None
+            return
+        if pipe.get("status") == "verifying":
+            return  # completion handled by the replay on_done callback
+        if pipe.get("status") == "repairing":
+            proc = state.get("pipeline_proc")
+            if proc is not None:
+                try:
+                    if proc.poll() is None:
+                        return
+                except Exception:
+                    pass
+            target = pipe.get("run_id")
+            if target:
+                _pipeline_start_verify(target, pipe)
             return
         try:
             waiting_done = bool(_agent_done_waiting())
@@ -1992,11 +2122,14 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         runs_dir = recordings / "agent-runs"
         if not (runs_dir / f"{run_id}.json").is_file():
             raise HTTPException(404, "agent run not found")
-        # Preference: proven AI script first; codegen-recorded is the
-        # instant deterministic fallback until it has a verified replay.
+        # Preference: verified codegen script first, then the AI script,
+        # then an unverified codegen recording, then the cell export.
         recorded = runs_dir / f"{run_id}-recorded.py"
         ai_script = runs_dir / f"{run_id}-ai.py"
-        if ai_script.is_file():
+        if recorded.is_file() and _is_codegen_script(recorded) \
+                and _codegen_verified(recordings, run_id):
+            script = recorded
+        elif ai_script.is_file():
             script = ai_script
         elif recorded.is_file():
             script = recorded
@@ -2043,7 +2176,11 @@ fetch("/api/bundles/""" + bundle_id + """/rrweb-events").then(r=>r.json()).then(
         if not _golden_name_ok(name):
             raise HTTPException(400, "invalid golden name")
         recorded = runs_dir / f"{run_id}-recorded.py"
-        script = runs_dir / f"{run_id}-ai.py"
+        if recorded.is_file() and _is_codegen_script(recorded) \
+                and _codegen_verified(recordings, run_id):
+            script = recorded
+        else:
+            script = runs_dir / f"{run_id}-ai.py"
         if not script.is_file():
             script = recorded
         if not script.is_file():

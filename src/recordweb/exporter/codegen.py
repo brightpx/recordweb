@@ -67,11 +67,21 @@ def _locator(page, spec):
 
 
 def _first_visible(page, specs):
+    # Upstream-strict semantics: a candidate wins only when exactly one
+    # visible element matches it; ambiguous candidates fall through to the
+    # next (more specific) spec in the chain.
     for spec in specs:
         try:
             loc = _locator(page, spec)
-            if loc.count() and loc.first.is_visible():
-                return loc.first
+            visible_matches = []
+            for i in range(min(loc.count(), 20)):
+                item = loc.nth(i)
+                if item.is_visible():
+                    visible_matches.append(item)
+                    if len(visible_matches) > 1:
+                        break
+            if len(visible_matches) == 1:
+                return visible_matches[0]
         except Exception:
             continue
     return None
@@ -158,6 +168,11 @@ def _specs_for(sel, is_input=False):
 
     if not isinstance(sel, dict):
         return specs
+    # Locator chosen at record time against the live DOM (scored and
+    # uniqueness-verified by collector.js) always leads the chain.
+    best = sel.get("best") if isinstance(sel.get("best"), dict) else None
+    if best and isinstance(best.get("spec"), (list, tuple)) and best["spec"]:
+        add(tuple(x if isinstance(x, bool) else str(x) for x in best["spec"]))
     if sel.get("testId"):
         add(("testid", str(sel["testId"])))
     role = str(sel.get("role") or "")
@@ -311,6 +326,8 @@ def generate_codegen_script(bundle_dir) -> str:
             _soft_pw.add(_i)
             if _i > 0 and deduped[_i - 1][0] == "fill":
                 _soft_pw.add(_i - 1)
+            if _i + 1 < len(deduped) and deduped[_i + 1][0] == "fill":
+                _soft_pw.add(_i + 1)
 
     body_lines = []
     for idx, act in enumerate(deduped):

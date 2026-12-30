@@ -70,6 +70,28 @@ def test_codegen_password_input_gets_type_fallback_first(tmp_path):
     assert "_act_logout_soft(page)" in code
 
 
+def test_codegen_prefers_recorded_best_spec(tmp_path):
+    bundle = _write_clicks(tmp_path, [
+        _ev(1, "nav", url="https://ex.test/"),
+        _ev(2, "click", selector={"tag": "button", "text": "SIGN IN",
+                                  "css": "div > button:nth-of-type(1)",
+                                  "role": "button", "ariaLabel": "SIGN IN",
+                                  "best": {"spec": ["role", "button", "SIGN IN"],
+                                           "score": 100, "count": 1, "index": 0}},
+            point={"x": 1, "y": 2}),
+        _ev(3, "click", selector={"tag": "a", "text": "Next", "css": "#next",
+                                  "role": "link", "ariaLabel": "Next"},
+            point={"x": 3, "y": 4}),
+    ])
+    code = generate_codegen_script(bundle)
+    role_pos = code.index('("role", \'button\', \'SIGN IN\')') \
+        if '("role", \'button\', \'SIGN IN\')' in code else code.index("SIGN IN")
+    css_pos = code.index("div > button:nth-of-type(1)")
+    assert role_pos < css_pos
+    # runtime helper enforces exactly-one-visible uniqueness
+    assert "visible_matches" in code
+
+
 def test_codegen_skips_duplicate_nav_and_submit(tmp_path):
     bundle = _write_clicks(tmp_path, [
         _ev(1, "nav", url="https://ex.test/"),
