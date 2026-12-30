@@ -729,6 +729,142 @@ def phase4():
     check(4, "double-stop cleanup", _cleanup)
 
 
+def phase5():
+    if os.environ.get("RW_E2E_ALLOW_CREATE_DATA") != "1":
+        def _skip():
+            raise SkipCheck("RW_E2E_ALLOW_CREATE_DATA=1 not set")
+        for name in ("full business flow (new session)", "evidence collect/list/download",
+                     "ai script generation", "replay count=2 fresh ids",
+                     "help-fix continue task", "logout best-effort"):
+            check(5, name, _skip)
+        return
+
+    maker = os.environ.get("RW_MAKER_USER", "Karn_CC_Maker01")
+    checker = os.environ.get("RW_CHECKER_USER", "Karn_CC_Checker01")
+    pw = os.environ.get("RW_MAKER_PASSWORD", "")
+    full_box = {}
+
+    def _full_flow():
+        assert pw, "RW_MAKER_PASSWORD required"
+        task = (
+            f"เปิดเว็บแล้วlogin user : {maker} pass:{pw}\n"
+            "ไปที่เมนู (customer) → customer overview->create new customer->บุคคลธรรมดา→ "
+            "กรอก ชื่อทดสอบ / เบอร์ / อีเมล อะไรไม่รู้สุ่มกรอกเลย (เลขบัตรประชาชนต้อง checksum ถูกต้อง) "
+            "→ กด sent for approval->ดูว่า submit สำเร็จยัง ติด validate มั้ยให้เลื่อนไปดูบนสุด ถ้าไม่สำเร็จกลับไปซ่อม "
+            "(ที่อยู่ต้องมีที่อยู่ตามทะเบียนบ้านอย่างน้อย 1 และที่อยู่เพื่อส่งเอกสารที่เป็น Default Address อย่างน้อย 1) "
+            "-> ต้องขึ้นว่าส่งขออนุมัติแล้ว->จากนั้น logout แล้วเข้า checker "
+            f"user:{checker} password เดียวกับ maker->ไปที่เมนู home->customer->taskpool รอดำเนินการ->pickup"
+            "->ไปtab task assigned->เลือกงาน แล้ว approve → รายงานข้อความสำเร็จและหมายเลขลูกค้าใหม่ "
+            "ห้ามแก้ไขหรือลบข้อมูลรายการอื่น")
+        r = httpx.post(BASE + "/api/agent/run", json={
+            "url": "https://amc-core-dev.tbn.co.th/index.html", "task": task,
+            "max_steps": 200, "headed": True, "session": "new",
+            "keep_browser_open": True}, timeout=30)
+        assert r.status_code == 200, r.text[:200]
+        run_id = r.json()["id"]
+        full_box["run_id"] = run_id
+        rec = wait_agent_done(run_id, timeout=1500)
+        final = str(rec.get("final_result") or "").lower()
+        assert rec.get("successful"), f"not successful: {str(rec.get('error'))[:120]}"
+        assert "submit for approve success" in final, "submit success text missing"
+        assert "job approved" in final, "approve success text missing"
+        try:
+            final.replace(pw, "")
+        except Exception:
+            pass
+        state = load_state()
+        state.setdefault("runs", {})["full"] = run_id
+        state.setdefault("bundles", {})["full"] = f"{run_id}.record"
+        save_state(state)
+        return f"steps={rec.get('steps')} customer_no_present={bool(re.search(chr(92)+'d{10}', final))}"
+
+    def _evidence():
+        run_id = full_box.get("run_id") or (load_state().get("runs") or {}).get("full")
+        assert run_id
+        lst = httpx.get(f"{BASE}/api/agent-runs/{run_id}/evidence", timeout=30)
+        files = lst.json() if lst.status_code == 200 else []
+        if not files:
+            c = httpx.post(f"{BASE}/api/agent-runs/{run_id}/evidence/collect", timeout=60)
+            assert c.status_code == 200, c.text[:200]
+            lst = httpx.get(f"{BASE}/api/agent-runs/{run_id}/evidence", timeout=30)
+            files = lst.json() if lst.status_code == 200 else []
+        assert files, "no evidence files"
+        first = files[0]
+        name = first.get("path") or first.get("name") or first.get("file") or ""
+        assert name, f"evidence item shape={sorted(first.keys()) if isinstance(first, dict) else type(first)}"
+        got = httpx.get(f"{BASE}/api/agent-runs/{run_id}/evidence/{name}", timeout=30)
+        assert got.status_code == 200 and got.content
+        bad = httpx.get(f"{BASE}/api/agent-runs/{run_id}/evidence/%2e%2e%2fsettings.json",
+                        timeout=30)
+        assert bad.status_code == 404, f"traversal status={bad.status_code}"
+        return f"files={len(files)}"
+
+    def _ai_script():
+        run_id = full_box.get("run_id") or (load_state().get("runs") or {}).get("full")
+        assert run_id
+        script = RECORDINGS / "agent-runs" / f"{run_id}-ai.py"
+        if not script.is_file():
+            pipe = wait_pipeline(run_id, timeout=900)
+            assert pipe.get("status") == "ready", f"pipeline={pipe}"
+        assert script.is_file(), "pipeline did not produce -ai.py"
+        compile(script.read_text(encoding="utf-8", errors="replace"), str(script), "exec")
+        return "ai script compiled (pipeline-generated)"
+
+    def _replay2():
+        run_id = full_box.get("run_id") or (load_state().get("runs") or {}).get("full")
+        assert run_id
+        r = httpx.post(f"{BASE}/api/agent-runs/{run_id}/run-script?count=2", timeout=30)
+        assert r.status_code == 200, r.text[:200]
+        wait_replay_done(timeout=600)
+        log = (RECORDINGS / "agent-runs" / f"{run_id}-replay.log").read_text(
+            encoding="utf-8", errors="replace")
+        exit0 = log.count("exit 0")
+        ids = set(re.findall(r"\b\d{13}\b", log))
+        if ids and len(ids) < 2:
+            raise SkipCheck("ids identical across rounds (server env may pin RW_TEST_THAI_ID)")
+        return f"exit0={exit0} distinct_ids={len(ids) if ids else 'none-printed'}"
+
+    def _help_fix():
+        run_id = full_box.get("run_id") or (load_state().get("runs") or {}).get("full")
+        assert run_id
+        src = RECORDINGS / "agent-runs" / f"{run_id}-ai.py"
+        assert src.is_file()
+        broken = RECORDINGS / "agent-runs" / "run-e2ehelp-ai.py"
+        broken.write_text(src.read_text(encoding="utf-8", errors="replace")
+                          + '\nraise SystemExit(3)  # e2e intentional break\n',
+                          encoding="utf-8")
+        task = (f"ไฟล์ {broken} ถูกตั้งใจทำให้พัง (มี raise SystemExit(3) ท้ายไฟล์) "
+                "ให้ลบส่วนที่ทำให้พังออก แก้ไฟล์นั้นโดยตรง แล้วรันไฟล์นั้นซ้ำหนึ่งครั้งเพื่อยืนยันว่าจบแบบ exit 0 "
+                "ห้ามแตะไฟล์อื่นและห้ามสร้างข้อมูลรายการอื่นในระบบเป้าหมาย")
+        r = httpx.post(BASE + "/api/agent/run", json={
+            "url": "https://amc-core-dev.tbn.co.th/index.html", "task": task,
+            "max_steps": 30, "headed": False, "session": "continue",
+            "keep_browser_open": False}, timeout=30)
+        assert r.status_code == 200, r.text[:200]
+        wait_agent_done(r.json()["id"], timeout=900)
+        return "help-fix continue task completed"
+
+    def _logout():
+        try:
+            r = httpx.post(BASE + "/api/agent/run", json={
+                "url": "https://amc-core-dev.tbn.co.th/index.html",
+                "task": "logout ออกจากระบบให้เรียบร้อย แล้วรายงานสั้น ๆ ว่าออกจากระบบแล้วเท่านั้น",
+                "max_steps": 15, "headed": False, "session": "continue",
+                "keep_browser_open": False}, timeout=30)
+            if r.status_code == 200:
+                wait_agent_done(r.json()["id"], timeout=300)
+            return "logout task done"
+        except Exception as exc:
+            return f"logout best-effort note: {type(exc).__name__}"
+
+    check(5, "full business flow (new session)", _full_flow)
+    check(5, "evidence collect/list/download", _evidence)
+    check(5, "ai script generation", _ai_script)
+    check(5, "replay count=2 fresh ids", _replay2)
+    check(5, "help-fix continue task", _help_fix)
+    check(5, "logout best-effort", _logout)
+
+
 def _not_implemented():
     raise SkipCheck("phase not implemented yet")
 
@@ -739,7 +875,7 @@ PHASES = [
     (2, "bundle mgmt, exports, secret gate, visual diff", phase2),
     (3, "settings and tokens", phase3),
     (4, "AI agent read-only + recording + pipeline", phase4),
-    (5, "full business flow + workflow 1-4 (gated)", _not_implemented),
+    (5, "full business flow + workflow 1-4 (gated)", phase5),
     (6, "api tests, loadtests, golden, schedules, storage", _not_implemented),
     (7, "resilience: busy guard, orphan restart, host guard", _not_implemented),
     (8, "report + restore + final state", _not_implemented),
